@@ -1,4 +1,5 @@
-# Public CI for the Go SDK module: lint, native FFI build, and Go tests.
+# CI of this mirror, which scripts/sync-mirrors.sh generates from
+# latchet-dev/latchet. It checks the Go SDK module: lint, native FFI build, and Go tests.
 name: ci
 
 on:
