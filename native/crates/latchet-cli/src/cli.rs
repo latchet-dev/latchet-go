@@ -25,7 +25,7 @@ use crate::daemon::view::{
     PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
-use crate::login::login_command;
+use crate::login::{login_command, LoginOptions};
 use crate::sys;
 
 /// Default daemon runtime thread count, overridable with `LATCHET_WORKER_THREADS`.
@@ -99,15 +99,19 @@ pub struct UpArgs {
     /// Create a TUN device so local applications reach the network by name.
     #[arg(long)]
     pub tun: bool,
-    /// Answer DNS for the network's names instead of relying on the hosts file.
+    /// Connect the DNS answerer to the system instead of relying on the hosts file.
     ///
-    /// Needs --tun: the answerer listens on a reserved overlay address that
-    /// is routed into the TUN device. Plain --dns connects it to the system
-    /// resolver per domain (systemd-resolved, NetworkManager in its dnsmasq
-    /// mode, or the dnsmasq of an OpenWrt router) and writes only the hosts
-    /// file when the machine has none of them. --dns=resolv-conf puts the
-    /// answerer among the machine's servers instead (through openresolv, or
-    /// by editing the resolver file), where it sees every query.
+    /// Needs --tun: the answerer listens on an address in the local address
+    /// block (it ends in .255.53) that is routed into the TUN device, whether
+    /// or not --dns is given. Plain
+    /// --dns connects it to the system resolver for the network's domains
+    /// only: through files in /etc/resolver on macOS, rules of the Name
+    /// Resolution Policy Table on Windows, and on Linux through
+    /// systemd-resolved, NetworkManager in its dnsmasq mode or the dnsmasq of
+    /// an OpenWrt router. A Linux machine with none of them gets only the
+    /// hosts file. --dns=resolv-conf puts the answerer among the
+    /// machine's servers instead (through openresolv, or by editing the
+    /// resolver file), where it sees every query.
     #[arg(
         long,
         value_enum,
@@ -121,21 +125,27 @@ pub struct UpArgs {
     ///
     /// Needs --dns and the default system-stack mode. Point a container's
     /// DNS (for Docker, "dns" in daemon.json) at the address; it answers the
-    /// same names with the same rules. Use the bridge address of the
-    /// containers, for example 172.17.0.1:53.
+    /// same names with the same rules, and passes every other name on to the
+    /// host's name servers, so list only this address. Use the bridge address
+    /// of the containers, for example 172.17.0.1:53.
     #[arg(long, value_name = "ADDRESS:PORT")]
     pub dns_listen: Option<std::net::SocketAddrV4>,
     /// Serve a local proxy for browsers and proxy applications on this machine.
     ///
     /// Listens on a loopback address (default 127.0.0.1:7378) for HTTP and
     /// SOCKS5, and on the same address over UDP for DNS. Private DNS names
-    /// and network addresses (node names, custom names, routes and the
-    /// overlay range) go through Latchet; every other destination is
-    /// connected directly, so the proxy can stay set for all traffic. The same port serves a proxy auto-configuration script and name
-    /// lists for Clash, Mihomo, sing-box and Surge; run `latchet local-proxy`
-    /// for the addresses. It takes no password, so every program on this
-    /// machine can reach whatever this node can reach, as with --tun. Latchet
-    /// never changes the system's proxy setting.
+    /// and network addresses (node names, custom names and routes)
+    /// go through Latchet; every other destination is
+    /// connected directly, so the proxy can stay set for all traffic. The same
+    /// port serves a proxy auto-configuration script and name lists for Clash,
+    /// Mihomo, sing-box and Surge; run `latchet local-proxy` for the addresses.
+    /// It takes no password, so every program on this machine can reach
+    /// whatever this node can reach, as with --tun. In user mode (non-root,
+    /// non-ephemeral), when no other system proxy is active, Latchet points
+    /// the automatic proxy setting (PAC) at it (per-user on Windows and
+    /// Linux GNOME/KDE; machine-wide on macOS) and restores the previous
+    /// setting on stop; an existing proxy is left unchanged. System services,
+    /// root runs, and --ephemeral nodes do not change system proxy settings.
     #[arg(
         long,
         env = "LATCHET_LOCAL_PROXY",
@@ -238,6 +248,12 @@ pub enum Command {
         /// Save the join key to FILE as environment lines and exit, for installers.
         #[arg(long, hide = true, value_name = "FILE")]
         env_file: Option<PathBuf>,
+        /// Record this node as a server in the account; without it the account infers the kind.
+        #[arg(long, value_name = "KIND", value_parser = ["server"])]
+        kind: Option<String>,
+        /// Network the confirmation page should preselect; you still confirm it.
+        #[arg(long, value_name = "ID", value_parser = crate::login::parse_network_hint)]
+        network: Option<String>,
         #[command(flatten)]
         args: UpArgs,
     },
@@ -297,44 +313,53 @@ pub enum Command {
     /// carries a token: keep it private. A node installed with --ephemeral
     /// saves nothing. This proxy needs the token and can go through an exit
     /// node; --local-proxy is the one without a password that only takes
-    /// private names.
+    /// private DNS names and network addresses.
     Proxy {
         /// Give the proxy a new token on the same port; the old URL stops
         /// working at once.
         #[arg(long)]
         new: bool,
     },
-    /// Show the browser and system proxy: no password, only private names go through Latchet.
+    /// Show or switch the browser and system proxy: no password, only private DNS names and routed addresses go through Latchet.
     ///
-    /// It also reports what this machine already does about proxies.
-    ///
-    /// Needs local-proxy on (latchet set local-proxy on). Prints the proxy, the script
-    /// and the name lists it serves, whether the system proxy is set and to what,
-    /// whether another program's tunnel carries the default route, and the proxy
-    /// applications whose configuration is here. Nothing is changed.
+    /// Pass `on`, `off`, or a loopback `ADDRESS:PORT` to turn it on or off
+    /// (same as `latchet set local-proxy ...`). With no argument, reports the
+    /// proxy, the script and name lists it serves, whether the system proxy is
+    /// set and to what, whether another program's tunnel carries the default
+    /// route, and the proxy applications whose configuration is here. Nothing
+    /// is changed when no argument is given.
     ///
     /// With --env it prints the environment variables that make curl, git and
     /// most command line programs use the proxy (PowerShell syntax on Windows):
-    /// `eval "$(latchet local-proxy --env)"`. Private DNS names go through
-    /// Latchet; every other address is connected directly.
+    /// `eval "$(latchet local-proxy --env)"`. Private DNS names and the
+    /// addresses of the routes this node may use go through Latchet; every
+    /// other address is connected directly.
     LocalProxy {
+        /// Optional: on, off, or a loopback ADDRESS:PORT (same as `latchet set local-proxy ...`).
+        #[arg(value_name = "on|off", conflicts_with_all = ["env", "restore_system_proxy", "summary"])]
+        action: Option<String>,
         /// Print the proxy environment variables instead of the report.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["restore_system_proxy", "summary"])]
         env: bool,
+        /// Internal: restore the previous automatic proxy setting saved in the state directory.
+        #[arg(long, hide = true, conflicts_with = "summary")]
+        restore_system_proxy: bool,
+        /// Internal: print one human sentence summarizing whether browsers can use the local proxy.
+        #[arg(long, hide = true)]
+        summary: bool,
     },
     /// Measure the round trip to a peer over an encrypted session.
     Ping {
         /// Peer node name.
         node: String,
     },
-    /// Log out of the network and stop the daemon; the same as down --logout.
+    /// Log out of the network, delete the saved identity and stop the daemon.
+    ///
+    /// Ephemeral nodes are removed from the server immediately; permanent nodes
+    /// stay listed as offline in the network until an admin removes them.
     Logout,
-    /// Stop the daemon of this state directory.
-    Down {
-        /// Log out of the network before stopping.
-        #[arg(long)]
-        logout: bool,
-    },
+    /// Stop the daemon of this state directory; the node stays registered.
+    Down,
     /// Read statistics from the local daemon.
     Admin {
         #[command(subcommand)]
@@ -393,7 +418,7 @@ pub enum ExposeAction {
         /// service is 127.0.0.1 on the same port.
         #[arg(value_name = "TARGET", conflicts_with = "target")]
         target_arg: Option<String>,
-        /// Overlay port to publish, when it differs from the local port.
+        /// Port to publish on the network, when it differs from the local port.
         #[arg(long = "as", value_name = "PORT")]
         as_port: Option<u16>,
         /// Local service as HOST:PORT; with a list of ports, only HOST.
@@ -408,7 +433,7 @@ pub enum ExposeAction {
         udp: bool,
         /// Send a PROXY protocol version 2 header to the local TCP service.
         ///
-        /// The header carries the peer's overlay address, its node name and its
+        /// The header carries the peer's IPv6 address, its node name and its
         /// tags. A local service that does not read the header will fail on it.
         #[arg(long)]
         proxy_protocol: bool,
@@ -418,13 +443,13 @@ pub enum ExposeAction {
     List,
     /// Stop publishing ports that expose add published.
     ///
-    /// PORTS is the overlay port, or a list or range such as 47984,47989 or
+    /// PORTS is the published port, or a list or range such as 47984,47989 or
     /// 47998-48000. The port is also removed from the saved set, so it does not
     /// come back at the next start. A port declared with --expose or a config
     /// file is changed there instead.
     #[command(visible_aliases = ["rm", "remove"])]
     Del {
-        /// Overlay port, or a list or range of ports.
+        /// Published port, or a list or range of ports.
         #[arg(value_name = "PORTS")]
         ports: String,
         /// The ports are UDP ports.
@@ -575,6 +600,7 @@ fn version_json() -> Value {
 
 /// Runs the command line tool and returns its exit code.
 pub fn main() -> ExitCode {
+    exit_on_panic();
     let args: Vec<String> = std::env::args_os()
         .map(|value| value.to_string_lossy().into_owned())
         .collect();
@@ -625,6 +651,25 @@ pub fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Exit status after a panic, the one an unwinding Rust program reports.
+pub const EXIT_PANIC: i32 = 101;
+
+/// Ends the process with [EXIT_PANIC] once the default hook has printed the
+/// panic, from whichever thread or task it happened on.
+///
+/// The release build aborts on a panic, and an abort is a crash: Windows Error
+/// Reporting collects it and Linux or macOS may write a core file, and either
+/// holds the node key and the session keys that were in memory. An ordinary
+/// exit leaves neither. The status is neither 0 nor 78, so the service manager
+/// starts the node again.
+fn exit_on_panic() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print(info);
+        std::process::exit(EXIT_PANIC);
+    }));
 }
 
 /// Exit status of `latchet up` when starting again cannot help (`EX_CONFIG`).
@@ -730,13 +775,6 @@ fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         .with_hint("Start the daemon with --tun --exit-node."));
     }
     let dns_listen = *dns_listen;
-    if tun && !sys::tun_bridge::available() {
-        return Err(ErrorObject::new(
-            ErrorCode::Unsupported,
-            "TUN mode is not available on this platform.",
-        )
-        .with_hint("Start the daemon without --tun, or run TUN mode on Linux or macOS."));
-    }
     if (dns.is_some() || dns_listen.is_some()) && !tun {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -750,6 +788,20 @@ fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
             "--dns-listen needs --dns: it serves the same answerer on one more address.",
         )
         .with_hint("Start the daemon with --tun --dns --dns-listen ADDRESS:PORT."));
+    }
+    if *dns == Some(DnsMode::ResolvConf) && !sys::tun::RESOLVER_FILE {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "--dns=resolv-conf is not available on this system: it has no resolver file.",
+        )
+        .with_hint("Use --dns, which sends only the network's names to the answerer."));
+    }
+    if dns_listen.is_some() && !sys::tun_bridge::system_stack_available() {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "--dns-listen is not available on this system: it needs the system-stack mode.",
+        )
+        .with_hint("Start the daemon with --tun --dns and without --dns-listen."));
     }
     if dns_listen.is_some() && tun_userspace {
         return Err(ErrorObject::new(
@@ -776,6 +828,58 @@ fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
     }
 
     Ok(())
+}
+
+/// How long the first-join probe waits for one control endpoint.
+const FIRST_JOIN_PROBE: Duration = Duration::from_secs(3);
+
+/// Opens one TCP connection to the control plane before a node's first join.
+///
+/// A network that blocks the control port otherwise leaves `latchet up` retrying
+/// without a word, so the caller prints the error and keeps going. The first
+/// endpoint that answers ends the probe, so a normal start adds one connection
+/// and no wait. A saved registration skips it.
+pub(crate) async fn probe_first_join(
+    endpoints: &[latchet_proto::identity::ControlEndpoint],
+) -> Result<(), ErrorObject> {
+    for endpoint in endpoints {
+        if control_reachable_within(&endpoint.to_string(), FIRST_JOIN_PROBE).await {
+            return Ok(());
+        }
+    }
+    Err(unreachable_control_error(endpoints))
+}
+
+/// The error for a control plane that did not accept a connection.
+///
+/// The hint names ports only: the control ports come from the endpoints, and the
+/// relay port is named when the control port is the standard one, the only case
+/// where it is known.
+pub(crate) fn unreachable_control_error(
+    endpoints: &[latchet_proto::identity::ControlEndpoint],
+) -> ErrorObject {
+    let mut control: Vec<u16> = endpoints.iter().map(|endpoint| endpoint.port()).collect();
+    control.sort_unstable();
+    control.dedup();
+    let list = |ports: &[u16]| {
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut allow = format!("TCP {}", list(&control));
+    if control.contains(&latchet_proto::naming::DEFAULT_CONTROL_PORT) {
+        let relay = latchet_proto::naming::DEFAULT_RELAY_PORT;
+        allow.push_str(&format!(", and UDP and TCP {relay}"));
+    }
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "This machine could not open a connection to the network's control plane.",
+    )
+    .with_hint(format!(
+        "Check the network connection. If this network is restricted (an office, a school, a hotel), it may be blocking Latchet's ports: allow outgoing {allow}."
+    ))
 }
 
 /// Starts the daemon and keeps it in the foreground.
@@ -854,10 +958,18 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             server,
             no_browser,
             env_file,
+            kind,
+            network,
             args,
         } => {
             check_up_args(&args)?;
-            login_command(&server, no_browser, env_file, args, state_dir, join, json).await
+            let options = LoginOptions {
+                no_browser,
+                env_file,
+                kind: kind.as_deref(),
+                network: network.as_deref(),
+            };
+            login_command(&server, options, args, state_dir, join, json).await
         }
         Command::Status { live, ready } => {
             let status: StatusView =
@@ -1116,7 +1228,86 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
-        Command::LocalProxy { env: true } => {
+        Command::LocalProxy {
+            restore_system_proxy: true,
+            ..
+        } => {
+            let dir = state_dir.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::sys::system_proxy::restore_report(Some(&dir))
+            })
+            .await
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::Internal,
+                    format!("The system proxy restore did not finish: {error}."),
+                )
+            })?;
+            match outcome {
+                crate::sys::system_proxy::RestoreOutcome::Restored => {
+                    if json {
+                        print_json(&json!({ "restored": true }));
+                    } else {
+                        println!("System proxy setting restored.");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                crate::sys::system_proxy::RestoreOutcome::NothingToRestore
+                | crate::sys::system_proxy::RestoreOutcome::SkippedUserChanged => {
+                    if json {
+                        print_json(&json!({ "restored": false }));
+                    } else {
+                        println!("No saved Latchet system proxy setting to restore.");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                crate::sys::system_proxy::RestoreOutcome::Failed {
+                    reason,
+                    manual_command,
+                } => {
+                    if json {
+                        print_json(&json!({
+                            "restored": false,
+                            "error": reason,
+                            "manual_command": manual_command,
+                        }));
+                    } else {
+                        eprintln!("Could not restore the system proxy setting automatically ({reason}); backup preserved.");
+                        eprintln!("Run this command to restore it manually: {manual_command}");
+                    }
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
+        Command::LocalProxy { summary: true, .. } => {
+            let view: LocalProxyView =
+                protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
+            if view.enabled {
+                let pac = view
+                    .endpoints
+                    .get("pac")
+                    .cloned()
+                    .or_else(|| {
+                        view.address
+                            .as_deref()
+                            .map(|addr| format!("http://{addr}/latchet/proxy.pac"))
+                    })
+                    .unwrap_or_else(|| String::from("http://127.0.0.1:7378/latchet/proxy.pac"));
+                if let Some(outcome) = &view.system_proxy {
+                    println!("{}", outcome.summary_line(&pac));
+                } else {
+                    println!(
+                        "Run `latchet local-proxy` to check browser proxy status and addresses."
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::LocalProxy {
+            action: Some(value),
+            ..
+        } => set_command(&state_dir, "local-proxy", &value, json).await,
+        Command::LocalProxy { env: true, .. } => {
             let view: LocalProxyView =
                 protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
             let vars = crate::local_proxy::env_vars(&view).ok_or_else(|| {
@@ -1136,7 +1327,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::LocalProxy { env: false } => {
+        Command::LocalProxy { env: false, .. } => {
             let view: LocalProxyView =
                 protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
             let own_tun =
@@ -1176,18 +1367,24 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_ping(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        command @ (Command::Down { .. } | Command::Logout) => {
-            let logout = matches!(command, Command::Logout | Command::Down { logout: true });
+        command @ (Command::Down | Command::Logout) => {
+            let logout = matches!(command, Command::Logout);
             let params = if logout {
                 json!({ "logout": true })
             } else {
                 json!({})
             };
             let result = protocol::call_once(&state_dir, Method::Down, params).await;
-            let removed = match result {
-                Ok(_) => false,
-                Err(error) if logout && error.code == ErrorCode::NotFound => true,
+            let (removed, was_running) = match result {
+                Ok(_) => (false, true),
+                Err(error) if logout && error.code == ErrorCode::NotFound => (true, true),
                 Err(error) if logout && error.code == ErrorCode::NotRunning => {
+                    // Always restore any saved system proxy even if offline logout fails.
+                    let dir = state_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::sys::system_proxy::restore(Some(&dir));
+                    })
+                    .await;
                     // The daemon is gone; the saved identity can still log out.
                     let outcome = latchet_core::control::logout_saved(&StateLocation::directory(
                         state_dir.clone(),
@@ -1202,22 +1399,54 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                             }
                             return Ok(ExitCode::SUCCESS);
                         }
-                        latchet_core::control::SavedLogout::LoggedOut => false,
-                        latchet_core::control::SavedLogout::Removed => true,
+                        latchet_core::control::SavedLogout::LoggedOut => (false, false),
+                        latchet_core::control::SavedLogout::Removed => (true, false),
                     }
+                }
+                Err(error) if !logout && error.code == ErrorCode::NotRunning => {
+                    let dir = state_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::sys::system_proxy::restore(Some(&dir));
+                    })
+                    .await;
+                    if let Some(cmd) = crate::sys::system_proxy::pending_manual_restore(&state_dir)
+                    {
+                        return Err(error.with_hint(format!(
+                            "The daemon is already stopped, but the saved system proxy could not be restored automatically. Run: {cmd}"
+                        )));
+                    }
+                    return Err(error.with_hint("The daemon is already stopped."));
                 }
                 Err(error) => return Err(error),
             };
+            let pending_restore = crate::sys::system_proxy::pending_manual_restore(&state_dir);
             if json {
                 let mut value = json!({ "stopped": true });
                 if removed {
                     value["removed"] = json!(true);
                 }
+                if let Some(cmd) = pending_restore {
+                    value["restore_system_proxy_command"] = json!(cmd);
+                }
                 println!("{value}");
-            } else if removed {
-                println!("node already removed on server; local registration cleared");
             } else {
-                println!("daemon stopped");
+                if removed {
+                    println!("node already removed on server; local registration cleared");
+                } else if logout {
+                    if was_running {
+                        println!("logged out; local identity removed and daemon stopped");
+                    } else {
+                        println!("logged out; local identity removed");
+                    }
+                    println!("(permanent nodes stay listed as offline until removed by an admin)");
+                } else {
+                    println!("daemon stopped");
+                }
+                if let Some(cmd) = pending_restore {
+                    eprintln!(
+                        "Warning: could not restore the system proxy setting automatically; backup preserved. Run: {cmd}"
+                    );
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1909,7 +2138,8 @@ fn classify_start_failure(state: TokenState, used_token: bool, error: &ErrorObje
         | ErrorCode::JoinSecretRevoked
         | ErrorCode::JoinSecretExhausted
         | ErrorCode::NodeExpired
-        | ErrorCode::NodeRemoved => TokenState::Rejected {
+        | ErrorCode::NodeRemoved
+        | ErrorCode::NodeLimit => TokenState::Rejected {
             code: error.code.as_str().to_owned(),
             message: error.message.clone(),
         },
@@ -1924,6 +2154,10 @@ fn classify_start_failure(state: TokenState, used_token: bool, error: &ErrorObje
 /// checked with a direct dial: it would always fail and hide the proxy diagnosis
 /// that the doctor performs afterwards.
 async fn control_reachable(endpoint: &str) -> bool {
+    control_reachable_within(endpoint, DOCTOR_TCP_TIMEOUT).await
+}
+
+async fn control_reachable_within(endpoint: &str, limit: Duration) -> bool {
     let Some((host, port)) = split_endpoint(endpoint) else {
         return false;
     };
@@ -1935,16 +2169,11 @@ async fn control_reachable(endpoint: &str) -> bool {
         .flatten();
     match proxy {
         Some(proxy) if proxy.uses_proxy_for(&target) => matches!(
-            tokio::time::timeout(
-                DOCTOR_TCP_TIMEOUT,
-                proxy.connect(&target, DOCTOR_TCP_TIMEOUT)
-            )
-            .await,
+            tokio::time::timeout(limit, proxy.connect(&target, limit)).await,
             Ok(Ok(_))
         ),
         _ => matches!(
-            tokio::time::timeout(DOCTOR_TCP_TIMEOUT, tokio::net::TcpStream::connect(endpoint))
-                .await,
+            tokio::time::timeout(limit, tokio::net::TcpStream::connect(endpoint)).await,
             Ok(Ok(_))
         ),
     }
@@ -1969,7 +2198,6 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             commit: Some(naming::BUILD_COMMIT.to_owned()),
             node: String::new(),
             name: None,
-            ip: None,
             ip6: None,
             network: None,
             control: ControlView {
@@ -1980,6 +2208,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
                 error: Some(error.clone()),
             },
             control_kx: None,
+            notice: None,
             ready: false,
             map_version: 0,
             router: false,
@@ -1990,6 +2219,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             socket: String::new(),
             started_unix: 0,
             tun: None,
+            access: Default::default(),
             saved: Default::default(),
             settings: None,
         },
@@ -2452,12 +2682,49 @@ async fn set_command(
     }
     let settings: crate::daemon::settings::SettingsView =
         protocol::call_typed_once(state_dir, Method::Settings, json!({})).await?;
+    let mut proxy_note: Option<String> = None;
+    if name == "local-proxy" {
+        if settings.local_proxy.is_some() {
+            if let Ok(view) = protocol::call_typed_once::<LocalProxyView>(
+                state_dir,
+                Method::LocalProxy,
+                json!({}),
+            )
+            .await
+            {
+                let pac_url = view
+                    .endpoints
+                    .get("pac")
+                    .cloned()
+                    .or_else(|| {
+                        view.address
+                            .as_deref()
+                            .map(|addr| format!("http://{addr}/latchet/proxy.pac"))
+                    })
+                    .unwrap_or_else(|| String::from("http://127.0.0.1:7378/latchet/proxy.pac"));
+                if let Some(outcome) = view.system_proxy {
+                    proxy_note = Some(outcome.summary_line(&pac_url));
+                }
+            }
+        } else if let Some(cmd) = crate::sys::system_proxy::pending_manual_restore(state_dir) {
+            proxy_note = Some(format!(
+                "Local proxy stopped, but the previous system proxy could not be restored automatically; backup preserved. Run: {cmd}"
+            ));
+        } else {
+            proxy_note = Some(String::from(
+                "Local proxy stopped; any system proxy setting Latchet configured was restored.",
+            ));
+        }
+    }
     if json {
         print_json(&settings);
     } else {
         println!("settings {}", settings_text(&settings));
         if name == "router" && settings.router {
             println!("router forwards once a policy route uses this node");
+        }
+        if let Some(note) = proxy_note {
+            println!("{note}");
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -2477,6 +2744,14 @@ fn set_saved(
     let location = StateLocation::directory(state_dir.to_path_buf());
     let saved = change.applied_to(state::load_preferences(&location)?);
     state::save_preferences(&location, &saved)?;
+    let mut pending_restore: Option<String> = None;
+    if name == "local-proxy" && saved.local_proxy.is_none() {
+        if let crate::sys::system_proxy::RestoreOutcome::Failed { manual_command, .. } =
+            crate::sys::system_proxy::restore_report(Some(state_dir))
+        {
+            pending_restore = Some(manual_command);
+        }
+    }
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
@@ -2489,6 +2764,11 @@ fn set_saved(
     } else {
         println!("settings {}", settings_text(&settings));
         println!("The node is not running; it uses these settings when it starts.");
+        if let Some(cmd) = pending_restore {
+            eprintln!(
+                "Warning: could not restore the system proxy setting automatically; backup preserved. Run: {cmd}"
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2553,13 +2833,13 @@ fn print_status(json: bool, status: &StatusView) {
     if let Some(network) = &status.network {
         println!("network  {} ({})", network.suffix, network.id);
     }
-    if let Some(ip) = &status.ip {
-        println!("ip       {ip}");
-    }
     if let Some(ip6) = &status.ip6 {
         println!("ip6      {ip6}");
     }
     println!("control  {}", control_text(&status.control));
+    if let Some(notice) = &status.notice {
+        println!("notice   {notice}");
+    }
     println!("map      version {}", status.map_version);
     println!("peers    {}", status.peers);
     println!("ports    {} published", status.published);
@@ -2592,11 +2872,23 @@ fn print_status(json: bool, status: &StatusView) {
     if !status.socket.is_empty() {
         println!("socket   {}", status.socket);
     }
+    if let Some(line) = status.access.fallback_line() {
+        println!("tun      {line}");
+    }
     if let Some(tun) = &status.tun {
-        if let Some(overlay6) = &tun.overlay6 {
-            println!("tun      {} for {}, {overlay6}", tun.device, tun.overlay);
+        if let Some(ip6_prefix) = &tun.ip6_prefix {
+            println!(
+                "tun      {} for {}, {ip6_prefix}",
+                tun.device, tun.local_block
+            );
         } else {
-            println!("tun      {} for {}", tun.device, tun.overlay);
+            println!("tun      {} for {}", tun.device, tun.local_block);
+        }
+        for moved in &tun.moves {
+            println!("tun      {moved}");
+        }
+        for note in &tun.checks.notes {
+            println!("tun      {}", note_text(note));
         }
         for conflict in &tun.checks.conflicts {
             println!("tun      conflict: {}", conflict.text());
@@ -2613,6 +2905,19 @@ fn print_status(json: bool, status: &StatusView) {
             }
         }
     }
+}
+
+/// One name resolution note as a line: where, what was done, what is left.
+pub(crate) fn note_text(note: &crate::tun_names::Note) -> String {
+    let mut line = match note.level {
+        crate::tun_names::NoteLevel::Error => format!("names broken: {}: {}", note.place, note.did),
+        crate::tun_names::NoteLevel::Hint => format!("{}: {}", note.place, note.did),
+    };
+    if !note.todo.is_empty() {
+        line.push_str("; ");
+        line.push_str(&note.todo);
+    }
+    line
 }
 
 fn control_text(control: &ControlView) -> String {
@@ -2638,7 +2943,7 @@ fn print_peers(json: bool, peers: &[PeerView]) {
         return;
     }
     if peers.is_empty() {
-        println!("no visible peers (no policy rule allows another node)");
+        println!("no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)");
         return;
     }
     let name_width = peers
@@ -2647,10 +2952,9 @@ fn print_peers(json: bool, peers: &[PeerView]) {
         .max()
         .unwrap_or(4)
         .max(4);
-    let ip_width = 15;
     println!(
-        "{:<name_width$}  {:<ip_width$}  {:<8}  {:<12}  {:>4}  PORTS",
-        "NAME", "IP", "ONLINE", "PATH", "RTT"
+        "{:<name_width$}  {:<8}  {:<12}  {:>4}  PORTS",
+        "NAME", "ONLINE", "PATH", "RTT"
     );
     for peer in peers {
         let ports = if peer.services.is_empty() {
@@ -2663,9 +2967,8 @@ fn print_peers(json: bool, peers: &[PeerView]) {
                 .join(",")
         };
         println!(
-            "{:<name_width$}  {:<ip_width$}  {:<8}  {:<12}  {:>4}  {}",
+            "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}",
             peer.name,
-            peer.ip,
             if peer.paused {
                 "paused"
             } else if peer.online {
@@ -2874,6 +3177,11 @@ fn print_events(json: bool, events: &[crate::daemon::view::EventView]) {
             .as_deref()
             .map_or_else(|| "unknown".to_owned(), short_key);
         match event.kind.as_str() {
+            "tun" => println!(
+                "{:<6} {}",
+                age_text(age),
+                event.message.as_deref().unwrap_or(&event.result)
+            ),
             "ingress" => println!(
                 "{:<6} {:<13} {}:{}  from {} via ingress {}",
                 age_text(age),
@@ -2932,22 +3240,42 @@ fn print_report(json: bool, report: &doctor::Report) {
     if let Some(notice) = &report.notice {
         println!("Note: {notice}");
     }
+    let width = report
+        .checks
+        .iter()
+        .map(|check| check.name.len())
+        .max()
+        .unwrap_or(10)
+        .max(10);
+    let mut ok_count = 0usize;
+    let mut warn_count = 0usize;
+    let mut fail_count = 0usize;
     for check in &report.checks {
         let verdict = match check.verdict {
-            Verdict::Ok => "ok",
-            Verdict::Warn => "warn",
-            Verdict::Fail => "fail",
+            Verdict::Ok => {
+                ok_count += 1;
+                "ok"
+            }
+            Verdict::Warn => {
+                warn_count += 1;
+                "warn"
+            }
+            Verdict::Fail => {
+                fail_count += 1;
+                "fail"
+            }
         };
-        println!("{:<10} {verdict:<4} {}", check.name, check.message);
+        println!("{:<width$} {verdict:<4} {}", check.name, check.message);
         if check.verdict != Verdict::Ok && !check.hint.is_empty() {
-            println!("{:<10}      fix: {}", "", check.hint);
+            println!("{:<width$}      fix: {}", "", check.hint);
         }
-        if check.verdict == Verdict::Fail {
+        if check.verdict != Verdict::Ok {
             if let Some(url) = crate::docs_link::url_for_check(&check.name, check.code.as_deref()) {
-                println!("{:<10}      docs: {url}", "");
+                println!("{:<width$}      docs: {url}", "");
             }
         }
     }
+    println!("Summary: {ok_count} ok, {warn_count} warn, {fail_count} fail.");
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
@@ -2960,6 +3288,67 @@ fn print_json<T: serde::Serialize>(value: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The help of --dns names how each system is connected, and the help
+    /// of local-proxy says that routed addresses go through it too.
+    #[test]
+    fn the_help_names_every_system_and_what_the_local_proxy_carries() {
+        use clap::CommandFactory as _;
+        let mut command = Cli::command();
+        command.build();
+        let up = command.find_subcommand("up").expect("up");
+        let dns = up
+            .get_arguments()
+            .find(|argument| argument.get_id() == "dns")
+            .and_then(|argument| argument.get_long_help())
+            .expect("dns help")
+            .to_string();
+        for system in ["macOS", "Windows", "Linux"] {
+            assert!(dns.contains(system), "{system}: {dns}");
+        }
+        let proxy = command.find_subcommand("local-proxy").expect("local-proxy");
+        let about = format!(
+            "{} {}",
+            proxy.get_about().expect("about"),
+            proxy.get_long_about().expect("long about")
+        );
+        assert!(about.contains("routed addresses"), "{about}");
+        assert!(about.contains("routes this node may use"), "{about}");
+    }
+
+    /// A full network turns the join away for good; doctor says so instead
+    /// of calling the key unverified.
+    #[test]
+    fn a_full_network_is_a_rejected_join_in_doctor() {
+        let error = ErrorObject::new(ErrorCode::NodeLimit, "The network is full.");
+        match classify_start_failure(TokenState::Unverified, true, &error) {
+            TokenState::Rejected { code, .. } => assert_eq!(code, "node_limit"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            classify_start_failure(TokenState::Unverified, false, &error),
+            TokenState::Unverified
+        ));
+    }
+
+    #[test]
+    fn a_name_note_says_when_names_are_broken() {
+        use crate::tun_names::{Note, NoteLevel};
+        let note = |level| Note {
+            place: String::from("hosts, line 3"),
+            did: String::from("left alone."),
+            todo: String::from("Delete that line."),
+            level,
+        };
+        assert_eq!(
+            note_text(&note(NoteLevel::Hint)),
+            "hosts, line 3: left alone.; Delete that line."
+        );
+        assert_eq!(
+            note_text(&note(NoteLevel::Error)),
+            "names broken: hosts, line 3: left alone.; Delete that line."
+        );
+    }
 
     /// The human line and the JSON state use the same word for every state
     /// the daemon reports, and `ready` is set only for a registered node.
@@ -3242,6 +3631,60 @@ mod tests {
         }
         let command = Cli::try_parse_from(["latchet", "logout"]).expect("logout");
         assert!(matches!(command.command, Command::Logout));
+        // `down` only stops the daemon; logging out has the one command above.
+        assert!(Cli::try_parse_from(["latchet", "down", "--logout"]).is_err());
+        let command = Cli::try_parse_from(["latchet", "down"]).expect("down");
+        assert!(matches!(command.command, Command::Down));
+    }
+
+    #[test]
+    fn the_blocked_network_hint_names_ports_from_the_endpoints_and_no_addresses() {
+        let endpoint =
+            |text: &str| latchet_proto::identity::ControlEndpoint::parse(text).expect("endpoint");
+        let standard =
+            unreachable_control_error(&[endpoint("203.0.113.9:7300"), endpoint("a.example:7300")]);
+        assert_eq!(standard.code, ErrorCode::ControlUnavailable);
+        assert!(
+            standard.hint.contains("TCP 7300, and UDP and TCP 7301"),
+            "{}",
+            standard.hint
+        );
+        for text in [&standard.hint, &standard.message] {
+            assert!(
+                !text.contains("203.0.113.9") && !text.contains("a.example"),
+                "{text}"
+            );
+        }
+        let custom =
+            unreachable_control_error(&[endpoint("a.example:9443"), endpoint("b.example:9444")]);
+        assert!(custom.hint.contains("TCP 9443, 9444"), "{}", custom.hint);
+        assert!(!custom.hint.contains("7301"), "{}", custom.hint);
+    }
+
+    #[tokio::test]
+    async fn the_first_join_probe_passes_on_an_open_port_and_fails_on_a_closed_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let open = listener.local_addr().expect("address");
+        let closed = {
+            let free = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            free.local_addr().expect("address")
+        };
+        let endpoint = |address: std::net::SocketAddr| {
+            latchet_proto::identity::ControlEndpoint::parse(&address.to_string()).expect("endpoint")
+        };
+        assert!(probe_first_join(&[endpoint(open)]).await.is_ok());
+        // The second endpoint answers although the first does not.
+        assert!(probe_first_join(&[endpoint(closed), endpoint(open)])
+            .await
+            .is_ok());
+        let error = probe_first_join(&[endpoint(closed)])
+            .await
+            .expect_err("closed");
+        assert_eq!(error.code, ErrorCode::ControlUnavailable);
     }
 
     #[test]
@@ -3452,5 +3895,20 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn local_proxy_accepts_on_off_and_address_shorthand() {
+        for value in ["on", "off", "127.0.0.1:9000"] {
+            let cli = Cli::try_parse_from(["latchet", "local-proxy", value]).expect(value);
+            match cli.command {
+                Command::LocalProxy { action, env, .. } => {
+                    assert_eq!(action.as_deref(), Some(value));
+                    assert!(!env);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["latchet", "local-proxy", "on", "--env"]).is_err());
     }
 }

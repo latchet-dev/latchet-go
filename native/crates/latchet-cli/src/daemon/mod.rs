@@ -10,12 +10,15 @@
 //! to stop by `latchet down` or a termination signal, then removes its socket,
 //! stops the TUN bridge and logs the node out.
 
+mod access;
 pub mod local_proxy;
 pub mod protocol;
 pub mod publications;
 pub mod saved;
 pub mod server;
 pub mod settings;
+#[cfg(feature = "test-panic")]
+mod test_panic;
 pub mod view;
 
 use std::collections::VecDeque;
@@ -48,11 +51,10 @@ use crate::daemon::server::{decode, Handler, HandlerFuture};
 use crate::daemon::view::{
     doctor_snapshot, peer_views, route_views, services_view, status_view, ControlView,
     DialCheckView, EventView, EventsView, ExposeView, ForwardView, LocalDnsView, LocalProxyView,
-    PingView, StatusView, TunView,
+    PingView, StatusView,
 };
 use crate::k8s_secret::{K8sSecretStore, StateDigest};
 use crate::sys::{socket, tun_bridge};
-use crate::tun_check::SharedChecks as TunChecksHandle;
 
 /// Most connection events the daemon keeps for `latchet events`.
 pub const EVENT_BUFFER: usize = 256;
@@ -80,9 +82,9 @@ pub struct UpOptions {
     pub join_file: Option<PathBuf>,
     /// Requested node name.
     pub name: Option<String>,
-    /// Create the TUN device and answer overlay traffic from local applications.
+    /// Create the TUN device and answer traffic to the network's local addresses from local applications.
     pub tun: bool,
-    /// Answer DNS queries on the reserved overlay address for the network suffix.
+    /// Answer DNS queries on its address in the local address block for the network suffix.
     ///
     /// Only meaningful together with the TUN device: without it the host has no
     /// route to the reserved address.
@@ -132,7 +134,6 @@ pub struct UpOptions {
 async fn start_local_proxy(
     node: &Node,
     addr: std::net::SocketAddr,
-    dns_listen: Option<std::net::SocketAddrV4>,
     dns_shared_with_tun: bool,
 ) -> Result<
     (
@@ -145,6 +146,11 @@ async fn start_local_proxy(
     let proxy = node
         .local_proxy(addr, local_proxy::DaemonLocalHost::new(node.clone()))
         .await?;
+    let addr = proxy.addr();
+    let dns_listen = match addr {
+        std::net::SocketAddr::V4(addr) => Some(addr),
+        std::net::SocketAddr::V6(_) => None,
+    };
     let mut dns = None;
     let mut dns_view = None;
     if let Some(listen) = dns_listen {
@@ -176,6 +182,7 @@ async fn start_local_proxy(
         socks5_url: Some(format!("socks5h://{addr}")),
         endpoints,
         dns: dns_view,
+        system_proxy: None,
     };
     Ok((proxy, dns, view))
 }
@@ -240,16 +247,15 @@ pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
     }
 }
 
-/// A TUN device or a gateway that did not start is most often a service that
-/// was installed without the permission for it.
+/// A gateway that did not start is most often a service that was installed
+/// without the permission for it. A TUN device that cannot start never gets
+/// here: the node falls back to the local proxy instead of failing.
 fn permission_hint(
     error: ErrorObject,
     before: &latchet_core::state::NodePreferences,
     tried: &latchet_core::state::NodePreferences,
 ) -> ErrorObject {
-    let option = if tried.tun && !before.tun {
-        "--tun"
-    } else if tried.gateway && !before.gateway {
+    let option = if tried.gateway && !before.gateway {
         "--gateway"
     } else {
         return error;
@@ -295,6 +301,8 @@ async fn run_session(
     if protocol::Client::connect(&state_dir).await.is_ok() {
         return Err(ErrorObject::from_code(ErrorCode::AlreadyRunning));
     }
+    #[cfg(feature = "test-panic")]
+    tokio::spawn(test_panic::watch(state_dir.clone()));
     // Before any socket exists: a daemon that cannot mark must not start, or its
     // traffic would loop into the tunnel the operator is about to build.
     // An exit node needs the mark too: it is what keeps the daemon's own
@@ -329,7 +337,17 @@ async fn run_session(
         None => None,
     };
 
+    if let Some(limit) = socket::path_over_limit(&state_dir) {
+        return Err(protocol::path_too_long_error(
+            ErrorCode::InvalidArgument,
+            &state_dir,
+            limit,
+        ));
+    }
     let listener = socket::Listener::bind(&state_dir).map_err(|error| bind_error(&error))?;
+    if !options.ephemeral {
+        access::remove_leftovers(&state_dir).await;
+    }
     let socket_address = listener.address();
     let started_unix = unix_now();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -351,7 +369,7 @@ async fn run_session(
     };
     let (phase_tx, phase_rx) = watch::channel(initial_phase);
     let handler: Arc<dyn Handler> = Arc::new(SwitchableHandler { phase: phase_rx });
-    let mut serve = tokio::spawn(server::serve(listener, handler, shutdown_rx.clone()));
+    let serve = tokio::spawn(server::serve(listener, handler, shutdown_rx.clone()));
 
     let join_token = match immediate_token {
         Some(token) => token,
@@ -402,6 +420,21 @@ async fn run_session(
                 ));
             }
         };
+        if let JoinCredential::Token(full) = &credential {
+            // Only a first join is probed; see `probe_first_join`. `Node::start`
+            // gives up after its own start-up timeout, so while the control
+            // plane is not reachable the daemon keeps probing here instead:
+            // one that starts alongside it (compose, CI, a reboot) must not
+            // exit before it answers, and a failed start would report a
+            // timeout where the real cause is the unreachable control plane.
+            if matches!(latchet_core::state::load(&config.location), Ok(None))
+                && !wait_for_control_plane(&full.endpoints(), options.json, shutdown_rx.clone())
+                    .await
+            {
+                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                return Ok(SessionEnd::Stopped);
+            }
+        }
         config = config.with_join(credential);
     }
     if options.gateway {
@@ -439,95 +472,56 @@ async fn run_session(
         .local_proxy
         .or(initial_desired.local_proxy)
         .or(saved.local_proxy);
+    let local_addr = if options.tun {
+        access::fixed_proxy_address(local_addr)
+    } else {
+        local_addr
+    };
     let local_v4 = match local_addr {
         Some(std::net::SocketAddr::V4(addr)) => Some(addr),
         _ => None,
     };
-    let dns_shared_with_tun = options.tun && options.dns && !options.tun_userspace;
-    let bridge = if options.tun {
-        let Some(address) = node.status().ip else {
+    let dns_shared_with_tun = options.tun && options.dns;
+    let bus = Arc::new(EventBus::default());
+    // TUN mode needs nothing from the node but its names: every address it
+    // hands out comes from the local block. When it cannot run, the daemon
+    // stays up and the local proxy carries the applications.
+    let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
+        dns: tun_bridge::DnsSettings {
+            enabled: options.dns,
+            resolv_conf: options.dns_resolv_conf,
+            listen: options.dns_listen,
+            local_proxy: local_v4.filter(|_| dns_shared_with_tun),
+        },
+        system_stack: !options.tun_userspace,
+        control_host: view::control_host(&state_dir),
+        exit_mark: options
+            .exit_node
+            .then_some(mark.unwrap_or(tun_bridge::EXIT_MARK)),
+        state_dir: (!options.ephemeral).then(|| state_dir.clone()),
+    });
+    let (access, access_task) = match access::start(
+        &node,
+        tun_settings,
+        local_addr,
+        (!options.ephemeral).then(|| state_dir.clone()),
+        Arc::clone(&bus),
+        options.json,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             let _ = node.shutdown().await;
-            return Err(ErrorObject::new(
-                ErrorCode::Internal,
-                "The node registered without an overlay address, so TUN mode cannot start.",
-            ));
-        };
-        let control_host = view::control_host(&state_dir);
-        match tun_bridge::start(
-            node.clone(),
-            address,
-            tun_bridge::DnsSettings {
-                enabled: options.dns,
-                resolv_conf: options.dns_resolv_conf,
-                listen: options.dns_listen,
-                local_proxy: local_v4.filter(|_| dns_shared_with_tun),
-            },
-            !options.tun_userspace,
-            control_host,
-            options
-                .exit_node
-                .then_some(mark.unwrap_or(tun_bridge::EXIT_MARK)),
-        )
-        .await
-        {
-            Ok(bridge) => Some(bridge),
-            Err(error) => {
-                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-                let _ = node.shutdown().await;
-                return Err(error);
-            }
+            return Err(error);
         }
-    } else {
-        None
     };
-    let tun_view = bridge.as_ref().map(|bridge| bridge.view().clone());
-    let tun_checks = bridge.as_ref().map(|bridge| bridge.checks());
-    if let Some(view) = &tun_view {
-        if options.json {
-            println!(
-                "{}",
-                json!({ "event": "tun", "device": view.device, "overlay": view.overlay, "hosts_file": view.hosts_file, "mode": view.mode })
-            );
-        } else {
-            println!(
-                "{} runs the TUN device {} for {} in {} mode (hosts file {})",
-                latchet_proto::naming::PRODUCT_NAME,
-                view.device,
-                view.overlay,
-                view.mode,
-                view.hosts_file
-            );
-        }
-    }
-
-    let mut local_proxy_handle = None;
-    let mut local_dns_handle = None;
-    let mut local_proxy_view = LocalProxyView::default();
-    if let Some(addr) = local_addr {
-        let started = start_local_proxy(&node, addr, local_v4, dns_shared_with_tun).await;
-        match started {
-            Ok((proxy, dns, view)) => {
-                local_proxy_handle = Some(proxy);
-                local_dns_handle = dns;
-                local_proxy_view = view;
-            }
-            Err(error) => {
-                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-                if let Some(bridge) = bridge {
-                    bridge.shutdown().await;
-                }
-                let _ = node.shutdown().await;
-                return Err(error);
-            }
-        }
-    }
 
     // Free heap memory goes back to the system when traffic stops, so a daemon
     // that just moved a large transfer does not stay that big.
     tokio::spawn(crate::sys::malloc::release_when_idle());
 
-    let bus = Arc::new(EventBus::default());
     let pump = spawn_event_pump(&node, Arc::clone(&bus));
     let state = DaemonState {
         inner: Arc::new(StateInner {
@@ -537,9 +531,7 @@ async fn run_session(
             started_unix,
             publications: Mutex::new(Publications::default()),
             bus,
-            tun: tun_view,
-            tun_checks,
-            local_proxy: local_proxy_view,
+            access,
             persist: !options.ephemeral,
             declared,
             restart: Mutex::new(None),
@@ -552,9 +544,7 @@ async fn run_session(
         if let Err(error) = state.reconcile_declarative(&initial_desired, true).await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             pump.abort();
-            if let Some(bridge) = bridge {
-                bridge.shutdown().await;
-            }
+            access_task.stop().await;
             let _ = node.shutdown().await;
             return Err(error);
         }
@@ -570,18 +560,14 @@ async fn run_session(
         if let Err(error) = state.restore_proxy().await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             pump.abort();
-            if let Some(bridge) = bridge {
-                bridge.shutdown().await;
-            }
+            access_task.stop().await;
             let _ = node.shutdown().await;
             return Err(error);
         }
         if let Err(error) = state.restore_saved(&initial_desired).await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             pump.abort();
-            if let Some(bridge) = bridge {
-                bridge.shutdown().await;
-            }
+            access_task.stop().await;
             let _ = node.shutdown().await;
             return Err(error);
         }
@@ -614,14 +600,13 @@ async fn run_session(
     });
 
     let waiting = wait_shutdown(shutdown_rx);
-    tokio::pin!(waiting);
-    tokio::select! {
-        _ = crate::sys::signal::shutdown() => {}
-        _ = &mut waiting => {}
-        _ = &mut serve => {}
-    }
-    let _ = shutdown_tx.send(true);
-    let _ = serve.await;
+    let stop = async {
+        tokio::select! {
+            _ = crate::sys::signal::shutdown() => {}
+            _ = waiting => {}
+        }
+    };
+    until_stopped(stop, serve, &shutdown_tx).await;
     saved_forwards.abort();
     if let Some(task) = config_watcher {
         task.abort();
@@ -629,12 +614,8 @@ async fn run_session(
     if let Some(task) = secret_watcher {
         task.abort();
     }
-    drop(local_proxy_handle);
-    drop(local_dns_handle);
     pump.abort();
-    if let Some(bridge) = bridge {
-        bridge.shutdown().await;
-    }
+    access_task.stop().await;
     let _ = node.shutdown().await;
     if let Some((store, digest)) = &secret_sync {
         let mut guard = digest.lock().await;
@@ -648,6 +629,28 @@ async fn run_session(
         Some(previous) => SessionEnd::Restart(previous),
         None => SessionEnd::Stopped,
     })
+}
+
+/// Waits for a stop request or for the control socket task to end, then stops
+/// the socket task and waits for it.
+///
+/// A `latchet down` makes both ready at once; the task must not be awaited
+/// again after the select already saw it finish, or the daemon panics before it
+/// removes the TUN device's routes and resolver settings.
+async fn until_stopped(
+    stop: impl Future<Output = ()>,
+    mut serve: JoinHandle<()>,
+    shutdown_tx: &watch::Sender<bool>,
+) {
+    tokio::pin!(stop);
+    let finished = tokio::select! {
+        _ = &mut stop => false,
+        _ = &mut serve => true,
+    };
+    let _ = shutdown_tx.send(true);
+    if !finished {
+        let _ = serve.await;
+    }
 }
 
 async fn stop_before_ready(
@@ -730,6 +733,76 @@ async fn wait_for_join_file(path: &Path, mut shutdown_rx: watch::Receiver<bool>)
             _ = tokio::time::sleep(JOIN_FILE_POLL_INTERVAL) => {}
         }
     }
+}
+
+/// How often the daemon repeats the "control plane unreachable" notice.
+const CONTROL_WAIT_NOTICE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The pause before probe number `attempt` (counted from 0): 2 s, 4 s, then 8 s
+/// at most, so a control plane that comes up is found within seconds without
+/// hammering one that stays down.
+fn control_wait_delay(attempt: u32) -> Duration {
+    Duration::from_secs(2u64 << attempt.min(2))
+}
+
+/// Probes the control plane until it accepts a connection. Returns `false`
+/// when a shutdown request arrived first.
+///
+/// The first failure and then one per [CONTROL_WAIT_NOTICE_INTERVAL] are
+/// reported: two lines on stderr, or with `json` one `waiting` event on stdout
+/// carrying the error object, so a program reading the events keeps the error
+/// code and hint.
+async fn wait_for_control_plane(
+    endpoints: &[latchet_proto::identity::ControlEndpoint],
+    json: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> bool {
+    let mut last_notice: Option<Instant> = None;
+    let mut attempt = 0u32;
+    loop {
+        // The probe is inside the select too: a stop request that arrives
+        // during a probe must not be lost between two waits.
+        let error = tokio::select! {
+            _ = crate::sys::signal::shutdown() => return false,
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+                continue;
+            }
+            probed = crate::cli::probe_first_join(endpoints) => match probed {
+                Ok(()) => return true,
+                Err(error) => error,
+            },
+        };
+        if last_notice.is_none_or(|when| when.elapsed() >= CONTROL_WAIT_NOTICE_INTERVAL) {
+            print_waiting(&error, json);
+            last_notice = Some(Instant::now());
+        }
+        let delay = control_wait_delay(attempt);
+        attempt = attempt.saturating_add(1);
+        tokio::select! {
+            _ = crate::sys::signal::shutdown() => return false,
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn print_waiting(error: &ErrorObject, json_output: bool) {
+    if json_output {
+        println!(
+            "{}",
+            json!({ "event": "waiting", "phase": "waiting", "error": error })
+        );
+        return;
+    }
+    eprintln!("latchet: {} Still trying.", error.message);
+    eprintln!("latchet: {}", error.hint);
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -934,7 +1007,6 @@ impl WaitingStatus {
             commit: (!naming::BUILD_COMMIT.is_empty()).then(|| naming::BUILD_COMMIT.to_owned()),
             node: String::new(),
             name: None,
-            ip: None,
             ip6: None,
             network: None,
             control: ControlView {
@@ -945,6 +1017,7 @@ impl WaitingStatus {
                 error: None,
             },
             control_kx: None,
+            notice: None,
             ready: false,
             map_version: 0,
             peers: 0,
@@ -955,6 +1028,7 @@ impl WaitingStatus {
             router: false,
             routes_waiting: Vec::new(),
             tun: None,
+            access: Default::default(),
             saved: Default::default(),
             settings: None,
         })
@@ -1046,9 +1120,12 @@ async fn wait_shutdown(mut shutdown: watch::Receiver<bool>) {
 
 fn bind_error(error: &std::io::Error) -> ErrorObject {
     match error.kind() {
-        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied => {
-            ErrorObject::from_code(ErrorCode::AlreadyRunning)
-        }
+        std::io::ErrorKind::AddrInUse => ErrorObject::from_code(ErrorCode::AlreadyRunning),
+        std::io::ErrorKind::PermissionDenied => ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            format!("Permission denied creating the daemon socket: {error}."),
+        )
+        .with_hint("Check permissions on the state directory, or pass a writable --state-dir."),
         _ => ErrorObject::new(
             ErrorCode::IoError,
             format!("The daemon socket could not be created: {error}."),
@@ -1065,9 +1142,9 @@ fn print_started(state: &DaemonState, json_output: bool) {
         }
         return;
     }
-    match (&status.name, &status.ip) {
-        (Some(name), Some(ip)) => println!(
-            "{} is running as {name} ({ip}) on {}; state in {}",
+    match &status.name {
+        Some(name) => println!(
+            "{} is running as {name} on {}; state in {}",
             latchet_proto::naming::PRODUCT_NAME,
             status.socket,
             state.inner.state_dir.display()
@@ -1168,6 +1245,7 @@ fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
                     result: event_result(connection.result).to_owned(),
                     ingress: None,
                     source: None,
+                    message: None,
                 }),
                 NodeEvent::UdpDrop {
                     reason,
@@ -1185,6 +1263,7 @@ fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
                     result: reason.as_str().to_owned(),
                     ingress: None,
                     source: None,
+                    message: None,
                 }),
                 NodeEvent::Ingress(ingress) => bus.push(EventView {
                     seq: 0,
@@ -1197,6 +1276,7 @@ fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
                     result: ingress.result.as_str().to_owned(),
                     ingress: Some(ingress.ingress),
                     source: Some(ingress.source.to_string()),
+                    message: None,
                 }),
                 _ => {}
             }
@@ -1227,11 +1307,9 @@ struct StateInner {
     started_unix: u64,
     publications: Mutex<Publications>,
     bus: Arc<EventBus>,
-    tun: Option<TunView>,
-    /// Live conflict checks of the TUN bridge, which keeps updating them.
-    tun_checks: Option<TunChecksHandle>,
-    /// What `--local-proxy` started, for `latchet local-proxy`.
-    local_proxy: LocalProxyView,
+    /// The TUN bridge or the local proxy, and how applications reach the
+    /// network through them.
+    access: Arc<access::Access>,
     /// Whether the node keeps state on disk, which is where the ports and
     /// forwards added by commands are saved.
     persist: bool,
@@ -1245,17 +1323,6 @@ struct StateInner {
 }
 
 impl DaemonState {
-    /// The TUN view with the conflict checks as they are now.
-    fn tun_now(&self) -> Option<TunView> {
-        let mut view = self.inner.tun.clone()?;
-        if let Some(checks) = &self.inner.tun_checks {
-            if let Ok(checks) = checks.lock() {
-                view.checks = checks.clone();
-            }
-        }
-        Some(view)
-    }
-
     fn status(&self) -> StatusView {
         let mut view = {
             let publications = self.inner.publications.lock().expect("publications");
@@ -1264,10 +1331,11 @@ impl DaemonState {
                 &self.inner.state_dir,
                 &self.inner.socket_address,
                 &publications,
-                self.tun_now().as_ref(),
+                self.inner.access.tun_view().as_ref(),
                 self.inner.started_unix,
             )
         };
+        view.access = self.inner.access.view();
         view.settings = self.settings_view().ok();
         view
     }
@@ -1459,7 +1527,10 @@ impl DaemonState {
         match method {
             Method::Status => value(self.status()),
             Method::Stats => value(self.inner.node.stats()),
-            Method::Peers => value(peer_views(&self.inner.node)),
+            Method::Peers => value(peer_views(
+                &self.inner.node,
+                self.inner.access.names().as_deref(),
+            )),
             Method::Services => {
                 let publications = self.inner.publications.lock().expect("publications");
                 value(services_view(&self.inner.node, &publications))
@@ -1514,7 +1585,7 @@ impl DaemonState {
                 let params: ProxyParams = decode(params)?;
                 self.proxy(params).await
             }
-            Method::LocalProxy => value(&self.inner.local_proxy),
+            Method::LocalProxy => value(self.inner.access.local_proxy()),
             Method::Ping => {
                 let params: PingParams = decode(params)?;
                 self.ping(params).await
@@ -1522,14 +1593,18 @@ impl DaemonState {
             Method::Down => self.down(decode(params)?).await,
             Method::Doctor => {
                 let publications = self.inner.publications.lock().expect("publications");
-                value(doctor_snapshot(
+                let names = self.inner.access.names();
+                let mut snapshot = doctor_snapshot(
                     &self.inner.node,
                     &self.inner.state_dir,
                     &self.inner.socket_address,
                     &publications,
-                    self.tun_now().as_ref(),
+                    self.inner.access.tun_view().as_ref(),
+                    names.as_deref(),
                     self.inner.started_unix,
-                ))
+                );
+                snapshot.status.access = self.inner.access.view();
+                value(snapshot)
             }
             Method::DialCheck => {
                 let params: DialCheckParams = decode(params)?;
@@ -2194,7 +2269,17 @@ impl DaemonState {
         // registration returned. Waiting briefly here keeps a name that was just
         // created from looking like a typo to a user or a script; a malformed
         // name and every other error return immediately.
-        let peer = resolve_for_ping(|| self.inner.node.resolve(&target)).await?;
+        let peer = resolve_for_ping(|| self.inner.node.resolve(&target))
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::NotFound
+                    && (error.hint.is_empty() || error.hint == ErrorCode::NotFound.hint())
+                {
+                    error.with_hint("Run latchet peers to list the peers visible to this node.")
+                } else {
+                    error
+                }
+            })?;
         let started = Instant::now();
         self.inner.node.ping(peer).await?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2226,9 +2311,9 @@ impl DaemonState {
         let saved = self.saved_preferences()?;
         Ok(settings::SettingsView {
             router: self.inner.node.is_router(),
-            tun: self.inner.tun.is_some(),
+            tun: self.inner.access.wants_tun(),
             gateway: self.inner.declared.iter().any(|name| name == "gateway") || saved.gateway,
-            local_proxy: self.inner.local_proxy.address.clone(),
+            local_proxy: self.inner.access.local_proxy().address.clone(),
             declared: self.inner.declared.clone(),
             error: self
                 .inner
@@ -2284,6 +2369,9 @@ impl DaemonState {
     }
 
     async fn down(&self, params: DownParams) -> Result<Value, ErrorObject> {
+        // Restore any system proxy before replying so callers (and browsers)
+        // observe the restored state immediately when `latchet down` returns.
+        self.inner.access.restore_system_proxy().await;
         let result = if params.logout {
             self.inner.node.logout().await
         } else {
@@ -2611,7 +2699,32 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_control_wait_backs_off_to_a_ceiling() {
+        let seconds: Vec<u64> = (0..6)
+            .map(|attempt| super::control_wait_delay(attempt).as_secs())
+            .collect();
+        assert_eq!(seconds, [2, 4, 8, 8, 8, 8]);
+        assert_eq!(super::control_wait_delay(u32::MAX).as_secs(), 8);
+    }
+
     use super::*;
+
+    /// A stop request and a finished control socket task at the same moment,
+    /// as `latchet down` produces them, must not panic whichever one the
+    /// select picks.
+    #[tokio::test]
+    async fn a_stop_that_meets_a_finished_socket_task_does_not_panic() {
+        for _ in 0..64 {
+            let serve = tokio::spawn(async {});
+            while !serve.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            until_stopped(std::future::ready(()), serve, &shutdown_tx).await;
+            assert!(*shutdown_rx.borrow());
+        }
+    }
 
     #[test]
     fn a_forward_request_asks_for_exactly_one_local_endpoint() {

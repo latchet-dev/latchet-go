@@ -54,8 +54,22 @@ pub mod limits {
     pub const MAX_UNREGISTERED: usize = 256;
     /// Connections one node may hold while it hands over to a new one.
     pub const MAX_CONNECTIONS_PER_NODE: u32 = 2;
-    /// Registration attempts allowed per source address per minute.
+    /// New-node registration attempts allowed per source address per minute.
     pub const REGISTRATION_ATTEMPTS_PER_MINUTE: u32 = 10;
+    /// Reconnects per minute one current node makes without touching its
+    /// address's budget. Beyond it the node's attempts count like a new one's.
+    pub const NODE_RECONNECTS_PER_MINUTE: u32 = 30;
+    /// Registers per source address per minute that the server may be asked
+    /// about and answer "not current" for. Past it the address's registers
+    /// without a join key are charged without asking.
+    ///
+    /// Current nodes do not use it, so a site of hundreds of nodes behind one
+    /// address all come back after a restart. The ones that do are removed
+    /// nodes trying once and keys the server never saw; at one every two
+    /// seconds an address cannot turn connections into a load on the server's
+    /// store, and a few stale nodes at a shared address do not hide the
+    /// current ones.
+    pub const CURRENT_MISSES_PER_MINUTE: u32 = 30;
     /// Minimum spacing between two event report batches.
     pub const REPORT_INTERVAL: Duration = Duration::from_secs(5);
     /// How long map changes are collected before one push is sent.
@@ -119,6 +133,24 @@ pub struct NetmapRequest {
 /// The maps a handler returns are already limited to what the receiving node
 /// may see: the map is the only description of the network a node receives.
 pub trait Handler: Send + Sync + 'static {
+    /// True when `key` is a node the network currently admits: registered,
+    /// not removed and not expired.
+    ///
+    /// The listener asks before it charges a register without a join key to
+    /// the source address's budget, so a node behind a shared address can
+    /// reconnect after a restart without waiting for that budget. The TLS
+    /// handshake has already proved the key, so the answer must come from
+    /// server state alone. The listener only asks while the key has free
+    /// reconnects left and the source address has not used up its "not
+    /// current" answers for the minute, but it asks before the address's
+    /// budget is checked, so it must be a cheap lookup. A key it reports
+    /// current whose register then fails is charged and loses its free
+    /// reconnects for a minute. The default treats every key as new, which
+    /// charges every register.
+    fn is_current_node(&self, _key: NodeKey) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
+
     /// Registers or refreshes a node and returns its identity attributes.
     ///
     /// The listener has already checked that the node speaks this protocol
@@ -238,22 +270,29 @@ pub trait Handler: Send + Sync + 'static {
 /// ends, which turns a join burst into a number an operator can read. Dropping
 /// the guard releases the count, so a connection that fails its handshake or
 /// sends something else first cannot leave the figure stuck above zero.
+///
+/// It also owns the connection's slot in the unregistered-connection limit,
+/// so that limit bounds sockets that have not registered yet and does not cap
+/// how many nodes can stay online.
 struct PendingRegistration<H: Handler> {
     handler: Arc<H>,
     counted: bool,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl<H: Handler> PendingRegistration<H> {
-    fn new(handler: Arc<H>) -> Self {
+    fn new(handler: Arc<H>, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         handler.pending_registration(1);
         Self {
             handler,
             counted: true,
+            permit: Some(permit),
         }
     }
 
     /// The connection registered and is no longer waiting.
     fn registered(&mut self) {
+        self.permit = None;
         if self.counted {
             self.counted = false;
             self.handler.pending_registration(-1);
@@ -290,7 +329,12 @@ pub struct Config {
     pub max_unregistered: usize,
     /// Connections one node may hold at the same time.
     pub max_connections_per_node: u32,
-    /// Registration attempts allowed per source address per minute.
+    /// New-node registration attempts allowed per source address per minute.
+    ///
+    /// A register from a node the handler reports as current does not count,
+    /// up to [`limits::NODE_RECONNECTS_PER_MINUTE`] per node; a refused one
+    /// counts after the fact and takes the node's free reconnects for a
+    /// minute.
     pub registration_attempts_per_minute: u32,
     /// Minimum spacing between two event report batches.
     pub report_interval: Duration,
@@ -391,6 +435,9 @@ pub struct ControlServer<H: Handler> {
     unregistered: Arc<Semaphore>,
     connections: Arc<std::sync::Mutex<HashMap<NodeKey, u32>>>,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
+    node_reconnects: Arc<std::sync::Mutex<HashMap<NodeKey, (u32, Instant)>>>,
+    /// Registers per source address the handler answered "not current" for.
+    current_misses: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
 }
 
 impl<H: Handler> ControlServer<H> {
@@ -408,6 +455,8 @@ impl<H: Handler> ControlServer<H> {
             unregistered,
             connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            node_reconnects: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            current_misses: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -471,11 +520,10 @@ impl<H: Handler> ControlServer<H> {
             let server = self.clone();
             let handler = Arc::clone(&self.handler);
             tokio::spawn(async move {
-                let pending = PendingRegistration::new(handler);
+                let pending = PendingRegistration::new(handler, permit);
                 if let Err(error) = server.connection(stream, peer, &acceptor, pending).await {
                     debug!(%peer, %error, "control connection ended");
                 }
-                drop(permit);
             });
         }
         info!("control listener stopped");
@@ -500,11 +548,10 @@ impl<H: Handler> ControlServer<H> {
                 return;
             }
         };
-        let pending = PendingRegistration::new(Arc::clone(&self.handler));
+        let pending = PendingRegistration::new(Arc::clone(&self.handler), permit);
         if let Err(error) = self.serve_handshake(tls, peer, pending).await {
             debug!(%peer, %error, "control connection ended");
         }
-        drop(permit);
     }
 
     async fn connection(

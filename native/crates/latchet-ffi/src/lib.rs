@@ -81,7 +81,7 @@ use crate::handle::{registry, Entry, Incoming, ListenerState, ServiceState, Stre
 /// It changes when a function is removed or changes its signature or meaning.
 /// Adding a function, or a field at the end of [`LatchetOptions`], does not
 /// change it.
-pub const LATCHET_ABI_VERSION: u32 = 1;
+pub const LATCHET_ABI_VERSION: u32 = 2;
 
 /// `latchet_options.flags`: keep the node key in memory and write no state to
 /// disk.
@@ -873,7 +873,7 @@ pub unsafe extern "C" fn latchet_listener_free(listener: LatchetListener) {
 /// caller as a file descriptor.
 ///
 /// On success `out_fd` holds a close-on-exec descriptor and `out_peer_json`
-/// holds the peer identity as `{"key","name","tags","ip"}`. The caller owns
+/// holds the peer identity as `{"key","name","tags","ip6"}`. The caller owns
 /// the descriptor: reading, writing, setting deadlines, half-closing and
 /// closing it are ordinary socket operations, and closing it ends the network
 /// stream. `out_stream` receives the stream handle for
@@ -936,8 +936,8 @@ pub unsafe extern "C" fn latchet_accept(
 
 /// Opens a TCP connection to a port another node published.
 ///
-/// The target may be a member name, a suffixed name, a node id or an overlay
-/// address. On success `out_fd` holds a close-on-exec descriptor connected to
+/// The target may be a member name, a suffixed name or a node id. On success
+/// `out_fd` holds a close-on-exec descriptor connected to
 /// the network stream; closing it closes the stream. `out_stream` receives the
 /// stream handle for `latchet_stream_wait_closed`; pass null when the handle is
 /// not needed, and release a handle that was returned with
@@ -966,7 +966,7 @@ pub unsafe extern "C" fn latchet_dial(
         if target.trim().is_empty() {
             return Err(FfiError::argument(
                 "target must not be empty.",
-                "Pass a member name, a suffixed name, a node id or an overlay address.",
+                "Pass a member name, a suffixed name or a node id.",
             ));
         }
         if port == 0 {
@@ -1123,7 +1123,7 @@ pub unsafe extern "C" fn latchet_forward(
         if target.trim().is_empty() {
             return Err(FfiError::argument(
                 "target must not be empty.",
-                "Pass a member name, a suffixed name, a node id or an overlay address.",
+                "Pass a member name, a suffixed name or a node id.",
             ));
         }
         if target_port == 0 {
@@ -1273,7 +1273,7 @@ pub unsafe extern "C" fn latchet_udp_listener_free(listener: LatchetUdpListener)
 /// Waits for the next datagram on a published UDP port.
 ///
 /// On success `buffer` receives the payload, `out_len` its length and
-/// `out_peer_json` the sender as `{"key","name","tags","ip"}`, exactly the
+/// `out_peer_json` the sender as `{"key","name","tags","ip6"}`, exactly the
 /// object `latchet_accept` returns. A `timeout_ms` of zero waits up to the
 /// default deadline of 30 seconds and reports `timeout` when nothing arrived;
 /// call again to keep waiting.
@@ -1349,8 +1349,8 @@ pub unsafe extern "C" fn latchet_udp_send_to(
 
 /// Opens a UDP association to a port another node published.
 ///
-/// The target may be a member name, a suffixed name, a node id or an overlay
-/// address. A port the destination does not publish is reported with the
+/// The target may be a member name, a suffixed name or a node id. A port the
+/// destination does not publish is reported with the
 /// `port_not_published` code, the same code the other SDKs use. Datagrams are
 /// unreliable: a payload that is lost on the way is not reported as an error.
 ///
@@ -1375,7 +1375,7 @@ pub unsafe extern "C" fn latchet_dial_udp(
         if target.trim().is_empty() {
             return Err(FfiError::argument(
                 "target must not be empty.",
-                "Pass a member name, a suffixed name, a node id or an overlay address.",
+                "Pass a member name, a suffixed name or a node id.",
             ));
         }
         if port == 0 {

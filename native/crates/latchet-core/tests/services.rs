@@ -7,7 +7,7 @@
 //! resolution from the network map in force and records published ports.
 
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,7 @@ use latchet_core::transport::udp::{Config, PeerKey, PeerSocket, Sender};
 use latchet_core::udp::{self, UdpListener};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{NetworkId, NodeId, NodeName, Tag};
+use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Netmap, Network, Peer, RelayTicket, SelfNode, Service};
 use latchet_proto::policy::{AllowList, PortSpec, Proto};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,7 +56,6 @@ fn service(proto: Proto, port: u16) -> Service {
 #[derive(Clone)]
 struct NodePlan {
     name: &'static str,
-    ip: Ipv4Addr,
     tags: Vec<Tag>,
     allow_in: Vec<PortSpec>,
     allow_out: Vec<PortSpec>,
@@ -63,10 +63,9 @@ struct NodePlan {
 }
 
 impl NodePlan {
-    fn new(name: &'static str, ip: Ipv4Addr) -> Self {
+    fn new(name: &'static str) -> Self {
         Self {
             name,
-            ip,
             tags: Vec::new(),
             allow_in: Vec::new(),
             allow_out: Vec::new(),
@@ -115,18 +114,22 @@ fn build_map(
         self_node: SelfNode {
             key: NodeId::from_bytes(self_key),
             name: NodeName::parse(plan.name).expect("name"),
-            ip: plan.ip,
             tags: plan.tags.clone(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(self_key),
+            ),
         },
         peers: vec![Peer {
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(peer_key),
+            ),
             key: NodeId::from_bytes(peer_key),
             name: NodeName::parse(_peer_plan.name).expect("peer name"),
-            ip: _peer_plan.ip,
             tags: _peer_plan.tags.clone(),
             online: true,
             paused: false,
@@ -204,7 +207,6 @@ fn wire(
 
 struct TestNode {
     identity: Arc<Identity>,
-    ip: Ipv4Addr,
     layer: Arc<SessionLayer>,
     netmap: watch::Sender<Arc<Netmap>>,
     _readers: Vec<JoinHandle<()>>,
@@ -253,14 +255,12 @@ async fn start_pair(plan_a: NodePlan, plan_b: NodePlan) -> Pair {
     Pair {
         a: TestNode {
             identity: a_identity,
-            ip: plan_a.ip,
             layer: a_layer,
             netmap: a_tx,
             _readers: vec![a_reader],
         },
         b: TestNode {
             identity: b_identity,
-            ip: plan_b.ip,
             layer: b_layer,
             netmap: b_tx,
             _readers: vec![b_reader],
@@ -272,7 +272,7 @@ async fn start_pair(plan_a: NodePlan, plan_b: NodePlan) -> Pair {
 #[derive(Debug)]
 struct FakeHost {
     layer: Arc<SessionLayer>,
-    ip: Ipv4Addr,
+    ip6: Ipv6Addr,
     netmap: watch::Sender<Arc<Netmap>>,
     published: Mutex<BTreeSet<(Proto, u16)>>,
 }
@@ -281,7 +281,10 @@ impl FakeHost {
     fn new(node: &TestNode) -> Arc<Self> {
         Arc::new(Self {
             layer: node.layer.clone(),
-            ip: node.ip,
+            ip6: node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &node.id(),
+            ),
             netmap: node.netmap.clone(),
             published: Mutex::new(BTreeSet::new()),
         })
@@ -323,8 +326,8 @@ impl ServiceHost for FakeHost {
             .remove(&(proto, port));
     }
 
-    fn overlay_ip(&self) -> Option<Ipv4Addr> {
-        Some(self.ip)
+    fn overlay_ip6(&self) -> Option<Ipv6Addr> {
+        Some(self.ip6)
     }
 
     fn report_service_health(&self, _proto: Proto, _port: u16, _available: bool) {}
@@ -444,8 +447,8 @@ fn token_from_url(url: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_resolves_a_name_for_every_connection() {
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(80)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![tcp(80)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(80)])
             .peer_services(vec![service(Proto::Tcp, 80)]),
     )
@@ -496,8 +499,8 @@ async fn expose_resolves_a_name_for_every_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expose_forwards_to_a_local_service_and_whois_names_the_peer() {
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(80)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![tcp(80)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(80)])
             .peer_services(vec![service(Proto::Tcp, 80)]),
     )
@@ -524,18 +527,20 @@ async fn expose_forwards_to_a_local_service_and_whois_names_the_peer() {
     let peer = wait_for_whois(&services, source).await;
     assert_eq!(peer.key, pair.b.id());
     assert_eq!(peer.name.as_str(), "client");
-    assert_eq!(peer.ip, Ipv4Addr::new(100, 64, 0, 2));
+    assert_eq!(
+        peer.ip6,
+        node_ip6(
+            &NetworkId::parse(NETWORK_ID).expect("network id"),
+            &pair.b.id()
+        )
+    );
     assert_eq!(handle.port(), 80);
     assert_eq!(handle.local(), LocalTarget::Addr(local));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_local_address_is_reported_as_not_found() {
-    let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)),
-    )
-    .await;
+    let pair = start_pair(NodePlan::new("api"), NodePlan::new("client")).await;
     let host = FakeHost::new(&pair.a);
     let services = host.services();
     let unknown: SocketAddr = "127.0.0.1:9".parse().expect("address");
@@ -547,8 +552,8 @@ async fn an_unknown_local_address_is_reported_as_not_found() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_an_expose_handle_unpublishes_the_port() {
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(81)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![tcp(81)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(81)])
             .peer_services(vec![service(Proto::Tcp, 81)]),
     )
@@ -587,7 +592,7 @@ async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
 /// The TLVs of one header as (type, text) pairs.
 fn header_tlvs(header: &[u8]) -> Vec<(u8, String)> {
     let mut tlvs = Vec::new();
-    let mut at = 28;
+    let mut at = 52;
     while at + 3 <= header.len() {
         let kind = header[at];
         let size = u16::from_be_bytes([header[at + 1], header[at + 2]]) as usize;
@@ -606,8 +611,8 @@ async fn an_exposed_service_receives_the_proxy_header_before_the_first_byte() {
         Tag::parse("prod").expect("tag"),
     ];
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(80)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![tcp(80)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(80)])
             .peer_services(vec![service(Proto::Tcp, 80)])
             .tags(tags),
@@ -665,13 +670,14 @@ async fn an_exposed_service_receives_the_proxy_header_before_the_first_byte() {
         .expect("header");
     assert_eq!(&header[..12], b"\r\n\r\n\x00\r\nQUIT\n");
     assert_eq!(header[12], 0x21);
-    assert_eq!(header[13], 0x11);
+    assert_eq!(header[13], 0x21);
     let length = u16::from_be_bytes([header[14], header[15]]) as usize;
     assert_eq!(header.len(), 16 + length);
-    assert_eq!(&header[16..20], &[100, 64, 0, 2]);
-    assert_eq!(&header[20..24], &[100, 64, 0, 1]);
-    assert_eq!(&header[24..26], &[0, 0]);
-    assert_eq!(&header[26..28], &80u16.to_be_bytes());
+    let network = NetworkId::parse(NETWORK_ID).expect("network id");
+    assert_eq!(&header[16..32], &node_ip6(&network, &pair.b.id()).octets());
+    assert_eq!(&header[32..48], &node_ip6(&network, &pair.a.id()).octets());
+    assert_eq!(&header[48..50], &[0, 0]);
+    assert_eq!(&header[50..52], &80u16.to_be_bytes());
     assert_eq!(
         header_tlvs(&header),
         vec![
@@ -687,10 +693,10 @@ async fn an_exposed_service_receives_the_proxy_header_before_the_first_byte() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_carries_a_local_connection_into_the_network() {
     let pair = start_pair(
-        NodePlan::new("local", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("local")
             .allow_out(vec![tcp(8000)])
             .peer_services(vec![service(Proto::Tcp, 8000)]),
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8000)]),
+        NodePlan::new("api").allow_in(vec![tcp(8000)]),
     )
     .await;
     let echo = spawn_echo(pair.b.layer.clone(), 8000);
@@ -720,10 +726,10 @@ async fn forward_carries_a_local_connection_into_the_network() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_forward_handle_stops_new_connections() {
     let pair = start_pair(
-        NodePlan::new("local", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("local")
             .allow_out(vec![tcp(8001)])
             .peer_services(vec![service(Proto::Tcp, 8001)]),
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8001)]),
+        NodePlan::new("api").allow_in(vec![tcp(8001)]),
     )
     .await;
     let echo = spawn_echo(pair.b.layer.clone(), 8001);
@@ -760,10 +766,10 @@ fn scratch_socket_path() -> PathBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_unix_forward_carries_a_local_connection_into_the_network() {
     let pair = start_pair(
-        NodePlan::new("local", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("local")
             .allow_out(vec![tcp(8002)])
             .peer_services(vec![service(Proto::Tcp, 8002)]),
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8002)]),
+        NodePlan::new("api").allow_in(vec![tcp(8002)]),
     )
     .await;
     let echo = spawn_echo(pair.b.layer.clone(), 8002);
@@ -813,10 +819,10 @@ async fn a_unix_forward_carries_a_local_connection_into_the_network() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dial_to_a_service_the_map_marks_down_fails_before_any_stream() {
     let pair = start_pair(
-        NodePlan::new("local", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("local")
             .allow_out(vec![tcp(9000)])
             .peer_services(vec![Service::with_health(Proto::Tcp, 9000, false)]),
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9000)]),
+        NodePlan::new("api").allow_in(vec![tcp(9000)]),
     )
     .await;
     let error = pair
@@ -834,10 +840,10 @@ async fn a_dial_to_a_service_the_map_marks_down_fails_before_any_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offline_peer_with_stale_service_health_is_not_refused_as_service_unavailable() {
     let pair = start_pair(
-        NodePlan::new("local", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("local")
             .allow_out(vec![tcp(9000)])
             .peer_services(vec![Service::with_health(Proto::Tcp, 9000, false)]),
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9000)]),
+        NodePlan::new("api").allow_in(vec![tcp(9000)]),
     )
     .await;
 
@@ -876,10 +882,10 @@ async fn an_offline_peer_with_stale_service_health_is_not_refused_as_service_una
 /// A pair where a is a network client and b publishes an echo service on port 80.
 async fn client_and_server() -> (Pair, JoinHandle<()>) {
     let pair = start_pair(
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("client")
             .allow_out(vec![tcp(80)])
             .peer_services(vec![service(Proto::Tcp, 80)]),
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(80)]),
+        NodePlan::new("api").allow_in(vec![tcp(80)]),
     )
     .await;
     let echo = spawn_echo(pair.b.layer.clone(), 80);
@@ -1112,8 +1118,8 @@ async fn the_proxy_handle_hides_its_token_in_debug_output() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_listener_and_socket_carry_datagrams_both_ways() {
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(9000)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![udp(9000)]),
+        NodePlan::new("client")
             .allow_out(vec![udp(9000)])
             .peer_services(vec![service(Proto::Udp, 9000)]),
     )
@@ -1152,8 +1158,8 @@ async fn udp_listener_and_socket_carry_datagrams_both_ways() {
 async fn udp_replies_stay_on_the_association_that_sent_the_datagram() {
     let port = 9006;
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(port)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![udp(port)]),
+        NodePlan::new("client")
             .allow_out(vec![udp(port)])
             .peer_services(vec![service(Proto::Udp, port)]),
     )
@@ -1204,8 +1210,8 @@ async fn udp_replies_stay_on_the_association_that_sent_the_datagram() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_send_drops_an_oversized_payload_without_an_error() {
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(9001)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![udp(9001)]),
+        NodePlan::new("client")
             .allow_out(vec![udp(9001)])
             .peer_services(vec![service(Proto::Udp, 9001)]),
     )
@@ -1230,8 +1236,8 @@ async fn udp_send_drops_an_oversized_payload_without_an_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_send_to_a_peer_without_an_association_is_a_clear_error() {
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(9002)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![udp(9002)]),
+        NodePlan::new("client")
             .allow_out(vec![udp(9002)])
             .peer_services(vec![service(Proto::Udp, 9002)]),
     )
@@ -1249,11 +1255,7 @@ async fn udp_send_to_a_peer_without_an_association_is_a_clear_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_udp_listener_unpublishes_the_port() {
-    let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)),
-    )
-    .await;
+    let pair = start_pair(NodePlan::new("api"), NodePlan::new("client")).await;
     let host = FakeHost::new(&pair.a);
     host.publish(Proto::Udp, 9003);
     let host_dyn: Arc<dyn ServiceHost> = host.clone();
@@ -1270,8 +1272,8 @@ async fn a_udp_listener_replies_while_a_receive_is_pending() {
     // made an asyncio-style datagram server impossible: one task waited for the
     // next datagram and the reply could not run until it returned.
     let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(9004)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("api").allow_in(vec![udp(9004)]),
+        NodePlan::new("client")
             .allow_out(vec![udp(9004)])
             .peer_services(vec![service(Proto::Udp, 9004)]),
     )
@@ -1317,11 +1319,7 @@ async fn a_udp_listener_replies_while_a_receive_is_pending() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_a_udp_listener_wakes_a_pending_receive() {
-    let pair = start_pair(
-        NodePlan::new("api", Ipv4Addr::new(100, 64, 0, 1)),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)),
-    )
-    .await;
+    let pair = start_pair(NodePlan::new("api"), NodePlan::new("client")).await;
     let host = FakeHost::new(&pair.a);
     host.publish(Proto::Udp, 9005);
     let host_dyn: Arc<dyn ServiceHost> = host.clone();

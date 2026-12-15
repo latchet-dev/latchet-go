@@ -84,7 +84,7 @@ extern "C" {
 #endif
 
 /* The ABI version this header describes; see latchet_abi_version(). */
-#define LATCHET_ABI_VERSION 1
+#define LATCHET_ABI_VERSION 2
 
 /* Status codes returned by every function that can fail. */
 #define LATCHET_OK 0
@@ -259,7 +259,7 @@ void latchet_listener_free(latchet_listener listener);
  * caller as a file descriptor.
  *
  * On success out_fd holds a close-on-exec descriptor and out_peer_json
- * holds the peer identity as {"key","name","tags","ip"}. The caller owns
+ * holds the peer identity as {"key","name","tags","ip6"}. The caller owns
  * the descriptor: reading, writing, setting deadlines, half-closing and
  * closing it are ordinary socket operations, and closing it ends the network
  * stream. out_stream receives the stream handle for
@@ -277,8 +277,8 @@ int32_t latchet_accept(latchet_listener listener, int32_t timeout_ms, latchet_st
 /*
  * Opens a TCP connection to a port another node published.
  *
- * The target may be a member name, a suffixed name, a node id or an overlay
- * address. On success out_fd holds a close-on-exec descriptor connected to
+ * The target may be a member name, a suffixed name or a node id. On success
+ * out_fd holds a close-on-exec descriptor connected to
  * the network stream; closing it closes the stream. out_stream receives the
  * stream handle for latchet_stream_wait_closed; pass null when the handle is
  * not needed, and release a handle that was returned with
@@ -395,7 +395,7 @@ void latchet_udp_listener_free(latchet_udp_listener listener);
  * Waits for the next datagram on a published UDP port.
  *
  * On success buffer receives the payload, out_len its length and
- * out_peer_json the sender as {"key","name","tags","ip"}, exactly the
+ * out_peer_json the sender as {"key","name","tags","ip6"}, exactly the
  * object latchet_accept returns. A timeout_ms of zero waits up to the
  * default deadline of 30 seconds and reports timeout when nothing arrived;
  * call again to keep waiting.
@@ -429,8 +429,8 @@ int32_t latchet_udp_send_to(latchet_udp_listener listener, const char * peer, co
 /*
  * Opens a UDP association to a port another node published.
  *
- * The target may be a member name, a suffixed name, a node id or an overlay
- * address. A port the destination does not publish is reported with the
+ * The target may be a member name, a suffixed name or a node id. A port the
+ * destination does not publish is reported with the
  * port_not_published code, the same code the other SDKs use. Datagrams are
  * unreliable: a payload that is lost on the way is not reported as an error.
  *

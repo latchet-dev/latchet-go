@@ -465,7 +465,7 @@ func TestExposeAndWhois(t *testing.T) {
 		// The node probes a published service from itself to keep its map
 		// entry honest; that probe connects from a loopback address and must
 		// not be mistaken for the forwarded client. The client connection
-		// arrives from its overlay address and is the one to report.
+		// arrives from its IPv6 address and is the one to report.
 		for {
 			conn, err := local.Accept()
 			if err != nil {
@@ -513,6 +513,13 @@ func TestExposeAndWhois(t *testing.T) {
 	peer := whoisWithRetry(t, server, address)
 	if name := labName(t, client); peer.Name != name {
 		t.Fatalf("expected %q, got %+v", name, peer)
+	}
+	clientStatus, err := client.Status()
+	if err != nil {
+		t.Fatalf("client status: %v", err)
+	}
+	if peer.IP6 == "" || peer.IP6 != clientStatus.IP6 {
+		t.Fatalf("whois ip6 %q, the peer reports %q", peer.IP6, clientStatus.IP6)
 	}
 	if closer, ok := conn.(interface{ CloseWrite() error }); ok {
 		_ = closer.CloseWrite()

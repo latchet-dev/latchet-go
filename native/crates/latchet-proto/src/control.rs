@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::errors::{ErrorCode, ErrorObject};
-use crate::identity::{JoinSecret, NetworkId, NodeId, NodeName, Tag};
+use crate::identity::{JoinSecret, NodeId, NodeName, Tag};
 use crate::json::{self, JsonError, MAX_JSON_SAFE_INT};
 use crate::limits::{
     MAX_CLIENT_VERSION_LEN, MAX_CONTROL_FRAME, MAX_ENDPOINTS_PER_PEER, MAX_EVENTS_PER_BATCH,
@@ -875,43 +875,57 @@ impl RegisterParams {
     }
 }
 
-/// The network identity as it appears in the register result.
-///
-/// This is the lenient form: the register result is a result object and
-/// results ignore unknown members. The network map has its own strict form.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NetworkInfo {
-    /// Network id.
-    pub id: NetworkId,
-    /// Domain suffix for managed host names.
-    pub suffix: String,
-    /// The network's overlay IPv4 range.
-    pub range: crate::ip::Ipv4Cidr,
-}
-
-impl NetworkInfo {
-    /// The strict network map form of the same network.
-    pub fn to_network(&self) -> Network {
-        Network {
-            id: self.id,
-            suffix: self.suffix.clone(),
-        }
-    }
-}
-
 /// Result of the register method.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegisterResult {
     /// Assigned node name.
     pub name: NodeName,
-    /// Assigned overlay address.
-    pub ip: Ipv4Addr,
     /// Tags granted by the join key.
     pub tags: Vec<Tag>,
     /// The network.
-    pub network: NetworkInfo,
+    #[serde(deserialize_with = "Network::read_lenient")]
+    pub network: Network,
     /// UNIX seconds when this node expires, or null.
     pub expires_at: Option<u64>,
+    /// A line for the person running the node, such as a version that will stop
+    /// being supported. Absent when the server has nothing to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// The control endpoints (`host:port`) a node should keep for reconnecting,
+    /// in the order to try them. Absent when the server does not change them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_endpoints: Option<Vec<String>>,
+}
+
+impl RegisterResult {
+    /// The control endpoints the server asks the node to keep.
+    ///
+    /// `None` when the server sent none, or when the list is empty, longer than
+    /// the endpoints a join key can carry, or holds an entry that is not a valid
+    /// `host:port`: a list the node cannot trust whole is not used in part.
+    pub fn control_endpoint_list(&self) -> Option<Vec<crate::identity::ControlEndpoint>> {
+        let list = self.control_endpoints.as_ref()?;
+        if list.is_empty() || list.len() > crate::limits::MAX_JOIN_TOKEN_ENDPOINTS + 1 {
+            return None;
+        }
+        list.iter()
+            .map(|text| crate::identity::ControlEndpoint::parse(text).ok())
+            .collect()
+    }
+
+    /// The notice, when it may be shown.
+    ///
+    /// A notice over [`crate::limits::MAX_NOTICE_LEN`] bytes, or with a control
+    /// character in it (a line break, an escape sequence), is dropped whole: a
+    /// terminal interprets what the server controls, and a cut or cleaned-up
+    /// text would still say something the server did not write.
+    pub fn display_notice(&self) -> Option<String> {
+        let text = self.notice.as_deref()?.trim();
+        let allowed = !text.is_empty()
+            && text.len() <= crate::limits::MAX_NOTICE_LEN
+            && !text.chars().any(char::is_control);
+        allowed.then(|| text.to_owned())
+    }
 }
 
 /// Parameters of the set_endpoints method.
@@ -1022,12 +1036,32 @@ pub enum EventResult {
     NotPublished,
 }
 
+/// Which side of the connection a node reports from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventDirection {
+    /// The reporting node opened the connection.
+    #[default]
+    Outbound,
+    /// The peer opened the connection to the reporting node.
+    Inbound,
+}
+
+impl EventDirection {
+    fn is_outbound(&self) -> bool {
+        *self == EventDirection::Outbound
+    }
+}
+
 /// One connection event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionEvent {
     /// The other node.
     pub peer: NodeId,
+    /// Who opened the connection. Absent means the reporting node did.
+    #[serde(default, skip_serializing_if = "EventDirection::is_outbound")]
+    pub dir: EventDirection,
     /// Transport protocol.
     pub proto: Proto,
     /// Port.
@@ -1609,7 +1643,7 @@ mod tests {
             arch: "x86_64".to_owned(),
             version: "0.1.0".to_owned(),
             ephemeral: Some(false),
-            protocol: 1,
+            protocol: naming::PROTOCOL_VERSION,
             lock: None,
         };
         good.validate().unwrap();
@@ -1617,7 +1651,7 @@ mod tests {
         bad.os = "plan9".to_owned();
         assert_eq!(bad.validate().unwrap_err().code, ErrorCode::InvalidParams);
         let mut bad = good.clone();
-        bad.protocol = 2;
+        bad.protocol = naming::PROTOCOL_VERSION + 1;
         assert_eq!(
             bad.validate().unwrap_err().code,
             ErrorCode::VersionUnsupported
@@ -1637,12 +1671,12 @@ mod tests {
             arch: "x86_64".to_owned(),
             version: "0.1.0".to_owned(),
             ephemeral: None,
-            protocol: 1,
+            protocol: 2,
             lock: None,
         };
         assert_eq!(
             serde_json::to_vec(&params).unwrap(),
-            br#"{"join_secret":null,"name":null,"hostname":"host","os":"linux","arch":"x86_64","version":"0.1.0","ephemeral":null,"protocol":1}"#.to_vec()
+            br#"{"join_secret":null,"name":null,"hostname":"host","os":"linux","arch":"x86_64","version":"0.1.0","ephemeral":null,"protocol":2}"#.to_vec()
         );
         // A range from another release is not a member this version knows.
         let mut value = serde_json::to_value(&params).unwrap();
@@ -1653,21 +1687,21 @@ mod tests {
     #[test]
     fn a_protocol_mismatch_says_which_side_to_upgrade_to_which_release() {
         let current = naming::PRODUCT_VERSION;
-        let same = serde_json::json!({"protocol": 1, "version": "9.9.9", "anything": true});
+        let same = serde_json::json!({"protocol": naming::PROTOCOL_VERSION, "version": "9.9.9", "anything": true});
         check_register_protocol(&same).unwrap();
 
         // A newer node: the control plane is the side to upgrade, to the node's
         // release, even when the node sends members this version does not know.
-        let newer = serde_json::json!({"protocol": 2, "version": "0.9.0", "new_member": [1]});
+        let newer = serde_json::json!({"protocol": 3, "version": "0.9.0", "new_member": [1]});
         let error = check_register_protocol(&newer).unwrap_err();
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
         assert!(
-            error.message.contains("Latchet 0.9.0 (protocol 2)"),
+            error.message.contains("Latchet 0.9.0 (protocol 3)"),
             "{}",
             error.message
         );
         assert!(error.message.contains(&format!("Latchet {current} (")));
-        assert!(error.message.contains("protocol 1)"));
+        assert!(error.message.contains("protocol 2)"));
         assert_eq!(
             error.hint,
             format!(
@@ -1783,9 +1817,8 @@ mod tests {
     fn register_result_is_lenient_about_new_members() {
         let json = serde_json::json!({
             "name": "api",
-            "ip": "100.64.0.5",
             "tags": ["svc"],
-            "network": {"id": "u7Ql2mYb9Xe4Tz1pRc3aBw", "suffix": "latchet.internal", "range": "100.64.0.0/24", "future": 1},
+            "network": {"id": "u7Ql2mYb9Xe4Tz1pRc3aBw", "suffix": "latchet.internal", "future": 1},
             "expires_at": null,
             "future_member": true
         });
@@ -1854,6 +1887,7 @@ mod tests {
         assert_eq!(empty.validate().unwrap_err().code, ErrorCode::InvalidParams);
         let event = ConnectionEvent {
             peer: key(),
+            dir: EventDirection::Outbound,
             proto: Proto::Tcp,
             port: 5432,
             result: EventResult::Allowed,
@@ -1874,6 +1908,27 @@ mod tests {
                 "ts": 1_760_000_000u64
             })
         );
+        // The direction travels only when the peer opened the connection, so
+        // a server that predates it still reads every outbound event.
+        let inbound = ConnectionEvent {
+            dir: EventDirection::Inbound,
+            ..event.clone()
+        };
+        let json = serde_json::to_value(&inbound).unwrap();
+        assert_eq!(json["dir"], "inbound");
+        assert_eq!(
+            serde_json::from_value::<ConnectionEvent>(json).unwrap(),
+            inbound
+        );
+        let without: ConnectionEvent = serde_json::from_value(serde_json::json!({
+            "peer": KEY_HEX, "proto": "tcp", "port": 5432, "result": "allowed", "ts": 1
+        }))
+        .unwrap();
+        assert_eq!(without.dir, EventDirection::Outbound);
+        assert!(serde_json::from_value::<ConnectionEvent>(serde_json::json!({
+            "peer": KEY_HEX, "dir": "sideways", "proto": "tcp", "port": 1, "result": "allowed", "ts": 1
+        }))
+        .is_err());
     }
 
     #[test]
@@ -1887,12 +1942,14 @@ mod tests {
             self_node: crate::netmap::SelfNode {
                 key: key(),
                 name: NodeName::parse("api").unwrap(),
-                ip: Ipv4Addr::new(100, 64, 0, 5),
                 tags: vec![Tag::parse("svc").unwrap()],
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
+                ip6: crate::names::node_ip6(
+                    &crate::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(),
+                    &key(),
+                ),
             },
             peers: vec![],
             relays: vec![],
@@ -2152,5 +2209,76 @@ mod tests {
             Request::empty(5, Method::Pause).unwrap().encode().unwrap(),
             br#"{"id":5,"method":"pause","params":{}}"#.to_vec()
         );
+    }
+
+    fn register_result(extra: &str) -> RegisterResult {
+        let text = format!(
+            r#"{{"name":"api","tags":[],"network":{{"id":"u7Ql2mYb9Xe4Tz1pRc3aBw","suffix":"latchet.internal"}},"expires_at":null{extra}}}"#
+        );
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn a_register_result_without_a_notice_reads_and_writes_as_before() {
+        let result = register_result("");
+        assert_eq!(result.notice, None);
+        assert_eq!(result.display_notice(), None);
+        assert!(!serde_json::to_string(&result).unwrap().contains("notice"));
+        // An older server's unknown members are ignored: results are lenient.
+        assert_eq!(register_result(r#","future":1"#).notice, None);
+    }
+
+    #[test]
+    fn a_notice_that_breaks_the_rules_is_dropped_whole() {
+        let plain = register_result(r#","notice":"Version 0.1 stops working on 2027-06-01.""#);
+        assert_eq!(
+            plain.display_notice().as_deref(),
+            Some("Version 0.1 stops working on 2027-06-01.")
+        );
+        for hostile in [
+            r#"\u001b[2Jupdate"#,
+            r#"update\r\nnow"#,
+            r#"bell\u0007"#,
+            r#"tab\there"#,
+            r#"   "#,
+            "",
+        ] {
+            let result = register_result(&format!(r#","notice":"{hostile}""#));
+            assert_eq!(result.display_notice(), None, "{hostile:?}");
+        }
+        let limit = crate::limits::MAX_NOTICE_LEN;
+        let at_limit = register_result(&format!(r#","notice":"{}""#, "é".repeat(limit / 2)));
+        assert_eq!(
+            at_limit.display_notice().map(|text| text.len()),
+            Some(limit)
+        );
+        let over = register_result(&format!(r#","notice":"{}""#, "a".repeat(limit + 1)));
+        assert_eq!(over.display_notice(), None);
+    }
+
+    #[test]
+    fn a_control_endpoint_list_is_used_whole_or_not_at_all() {
+        let list = |text: &str| register_result(&format!(r#","control_endpoints":{text}"#));
+        let ok = list(r#"["a.example:7300","198.51.100.7:7300"]"#)
+            .control_endpoint_list()
+            .unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].to_string(), "a.example:7300");
+        assert_eq!(register_result("").control_endpoint_list(), None);
+        assert_eq!(list("[]").control_endpoint_list(), None);
+        assert_eq!(
+            list(r#"["a.example:7300","nope"]"#).control_endpoint_list(),
+            None
+        );
+        let many = format!(
+            "[{}]",
+            [r#""a.example:7300""#; crate::limits::MAX_JOIN_TOKEN_ENDPOINTS + 2].join(",")
+        );
+        assert_eq!(list(&many).control_endpoint_list(), None);
+        let most = format!(
+            "[{}]",
+            [r#""a.example:7300""#; crate::limits::MAX_JOIN_TOKEN_ENDPOINTS + 1].join(",")
+        );
+        assert!(list(&most).control_endpoint_list().is_some());
     }
 }

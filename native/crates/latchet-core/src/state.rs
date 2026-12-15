@@ -5,7 +5,7 @@
 //! * `node.key` holds the 32 byte ed25519 seed of the node key and nothing else.
 //!   It is the only secret in the directory.
 //! * `state.json` holds what the control plane assigned to that key: the NodeId,
-//!   the node name, the overlay address, the network, and the control endpoint
+//!   the node name, the network, and the control endpoint
 //!   together with the server key needed to verify it again. It contains no
 //!   secret, so it may be inspected and copied.
 //!
@@ -21,9 +21,11 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use latchet_proto::control::{NetworkInfo, RegisterResult};
+use latchet_proto::control::RegisterResult;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NodeId, NodeName};
+use latchet_proto::limits::MAX_JOIN_TOKEN_ENDPOINTS;
+use latchet_proto::netmap::Network;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -31,10 +33,16 @@ use crate::sys;
 use crate::tls::{Identity, TlsError};
 
 pub use latchet_proto::naming::{
-    NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
+    LOCAL_NAMES_FILE, NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
 };
-/// Schema version written to [`STATE_FILE`]. Raise it whenever the layout of
-/// [`NodeState`] changes; a unit test fails when the layout changes without it.
+/// Schema version written to [`STATE_FILE`].
+///
+/// From release 0.2.0 on, `state.json`, `node-config.json` and `published.json`
+/// change only in ways an older file still reads: a new member is optional with
+/// a serde default, and a file written before it existed is migrated in place
+/// on the next write. `state_old` is kept only for files written before release
+/// 0.1.0 and is never raised for a newer layout. Raise this version only for a
+/// change that cannot be read in place, and then add a migration first.
 pub const STATE_VERSION: u32 = 1;
 /// Largest `node-config.json` this node accepts.
 const MAX_NODE_CONFIG_BYTES: usize = 512;
@@ -43,6 +51,10 @@ pub const SEED_LEN: usize = 32;
 /// Largest `state.json` this node accepts, so a damaged file cannot be parsed
 /// without bound.
 const MAX_STATE_BYTES: usize = 64 * 1024;
+/// Largest local names file this node reads. The TUN code writes at most
+/// 12000 names of at most 253 bytes, about 3 MiB; the parser there checks the
+/// exact layout, this only keeps a damaged file from being read without bound.
+pub const MAX_LOCAL_NAMES_BYTES: usize = 4 * 1024 * 1024;
 /// Largest `server-key-next.json` this node accepts.
 ///
 /// The file holds one key and one timestamp; the bound is generous for the
@@ -98,7 +110,6 @@ impl fmt::Display for StateLocation {
 /// the join key is never stored, so a copy of the directory is not a
 /// credential.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeState {
     /// Schema version; a file written by another version is rejected.
     pub version: u32,
@@ -106,14 +117,22 @@ pub struct NodeState {
     pub node_id: NodeId,
     /// The node name the server assigned.
     pub name: NodeName,
-    /// The control endpoint as `host:port`.
+    /// The control endpoint as `host:port`: the one that answered last.
     pub control: String,
+    /// The other control endpoints of the network, in the order to try them.
+    ///
+    /// A file written before the list was kept has none, and reads as a single
+    /// endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_fallbacks: Vec<String>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
-    pub network: NetworkInfo,
-    /// Overlay address assigned to this node.
-    pub ip: Ipv4Addr,
+    ///
+    /// A file written by release 0.1.1 also records the network's address range;
+    /// it is read and dropped, and the next write leaves it out.
+    #[serde(deserialize_with = "Network::read_lenient")]
+    pub network: Network,
     /// The identity must have a valid lock record to restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_required: bool,
@@ -125,28 +144,44 @@ impl NodeState {
         node_id: NodeId,
         server_key: NodeId,
         result: &RegisterResult,
-        endpoint: &ControlEndpoint,
+        endpoints: &[ControlEndpoint],
     ) -> Self {
+        let (first, rest) = endpoints
+            .split_first()
+            .expect("a node registers through at least one control endpoint");
         Self {
             version: STATE_VERSION,
             node_id,
             name: result.name.clone(),
-            control: endpoint.to_string(),
+            control: first.to_string(),
+            control_fallbacks: rest.iter().map(ToString::to_string).collect(),
             server_key,
             network: result.network.clone(),
-            ip: result.ip,
             lock_required: false,
         }
     }
 
-    /// The control endpoint recorded in the file.
+    /// The control endpoint that answered last.
     pub fn endpoint(&self) -> Result<ControlEndpoint, ErrorObject> {
-        ControlEndpoint::parse(&self.control).map_err(|_| {
+        self.endpoints().map(|mut all| all.remove(0))
+    }
+
+    /// Every control endpoint recorded in the file: the one that answered last
+    /// first, then the others in the order they were given.
+    pub fn endpoints(&self) -> Result<Vec<ControlEndpoint>, ErrorObject> {
+        let corrupt = || {
             ErrorObject::new(
                 ErrorCode::StateCorrupt,
-                "The saved control endpoint is not a valid host:port pair.",
+                "The saved control endpoints are not valid host:port pairs.",
             )
-        })
+        };
+        if self.control_fallbacks.len() > MAX_JOIN_TOKEN_ENDPOINTS {
+            return Err(corrupt());
+        }
+        std::iter::once(&self.control)
+            .chain(&self.control_fallbacks)
+            .map(|text| ControlEndpoint::parse(text).map_err(|_| corrupt()))
+            .collect()
     }
 
     /// True when this state was written for `identity`'s key.
@@ -189,13 +224,7 @@ pub fn load(location: &StateLocation) -> Result<Option<NodeState>, ErrorObject> 
     // it has a layout this release no longer reads.
     let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(corrupt)?;
     if let Some(version) = document.get("version").and_then(serde_json::Value::as_u64) {
-        // Builds before the first release candidate also wrote version 1, but
-        // without the network range; that layout is told apart here, once.
-        let before_range = version == u64::from(STATE_VERSION)
-            && document
-                .get("network")
-                .is_some_and(|network| network.is_object() && network.get("range").is_none());
-        if version < u64::from(STATE_VERSION) || before_range {
+        if version < u64::from(STATE_VERSION) {
             return Err(ErrorObject::new(
                 ErrorCode::StateOld,
                 format!(
@@ -238,7 +267,6 @@ pub fn save(location: &StateLocation, state: &NodeState) -> Result<(), ErrorObje
 /// not something the control plane assigned, and it must survive a new
 /// registration of the same node key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodePreferences {
     /// The node offers to forward routed requests.
     #[serde(default)]
@@ -252,6 +280,40 @@ pub struct NodePreferences {
     /// Loopback address of the daemon's local proxy, when it serves one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_proxy: Option<std::net::SocketAddr>,
+    /// Network address of the local address block TUN mode chose, so the
+    /// choice survives a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_block: Option<std::net::Ipv4Addr>,
+    /// Random seed that spreads node names over the chosen block, so a name
+    /// keeps its address across restarts. Written as 32 hex characters.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "seed_hex")]
+    pub local_addr_seed: Option<[u8; 16]>,
+}
+
+mod seed_hex {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<[u8; 16]>, out: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(seed) => out.serialize_str(&hex::encode(seed)),
+            None => out.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<[u8; 16]>, D::Error> {
+        let Some(text) = Option::<String>::deserialize(input)? else {
+            return Ok(None);
+        };
+        let mut seed = [0u8; 16];
+        if text.len() != 32 {
+            return Err(serde::de::Error::custom(
+                "the address seed must be 32 hexadecimal characters",
+            ));
+        }
+        hex::decode_to_slice(&text, &mut seed)
+            .map_err(|_| serde::de::Error::custom("the address seed must be hexadecimal"))?;
+        Ok(Some(seed))
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -280,7 +342,7 @@ pub fn load_preferences(location: &StateLocation) -> Result<NodePreferences, Err
             ),
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|error| {
+    let preferences: NodePreferences = serde_json::from_slice(&bytes).map_err(|error| {
         ErrorObject::new(
             ErrorCode::StateCorrupt,
             format!(
@@ -288,7 +350,23 @@ pub fn load_preferences(location: &StateLocation) -> Result<NodePreferences, Err
                 path.display()
             ),
         )
-    })
+    })?;
+    // The local proxy takes no credential, so an address other machines can
+    // reach would hand the network to them.
+    if preferences
+        .local_proxy
+        .is_some_and(|address| !address.ip().is_loopback())
+    {
+        return Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The node preferences file {} gives the local proxy an address that is not a loopback address.",
+                path.display()
+            ),
+        )
+        .with_hint("Set local_proxy to 127.0.0.1:7378, or remove it, then start again."));
+    }
+    Ok(preferences)
 }
 
 /// Persists the node preferences. Does nothing in memory-only mode.
@@ -309,6 +387,194 @@ pub fn save_preferences(
     })?;
     let path = directory.join(NODE_CONFIG_FILE);
     sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+}
+
+/// The address seed of TUN mode for a chosen local address block.
+pub struct LocalBlockSeed {
+    /// The seed that spreads peer names over the block.
+    pub seed: [u8; 16],
+    /// Why the block and the seed could not be kept, when they could not; the
+    /// addresses then may change after a restart.
+    pub not_kept: Option<ErrorObject>,
+}
+
+/// Keeps `block` as the node's local address block and returns the node's
+/// address seed, making a random one the first time.
+///
+/// The seed is random and stays in `node-config.json`: anyone can know the
+/// peer names, and a seed they could compute would let them choose a name that
+/// lands on another name's slot. Without a state directory the seed is new on
+/// every call. When the preferences cannot be read the seed is new as well and
+/// nothing is written over the file.
+pub fn keep_local_block(
+    location: &StateLocation,
+    block: Ipv4Addr,
+) -> Result<LocalBlockSeed, ErrorObject> {
+    let read = local_addr_seed(location)?;
+    if read.not_kept.is_some() {
+        return Ok(read);
+    }
+    Ok(LocalBlockSeed {
+        seed: read.seed,
+        not_kept: save_local_block(location, block, read.seed),
+    })
+}
+
+/// The node's address seed as kept at `location`, or a new random one when
+/// none is kept yet; nothing is written.
+///
+/// A caller that may still fail to use the block reads the seed with this and
+/// keeps block and seed with [save_local_block] once the block works, so a
+/// block that never ran is not remembered. When the preferences cannot be read
+/// the seed is new and `not_kept` says why.
+pub fn local_addr_seed(location: &StateLocation) -> Result<LocalBlockSeed, ErrorObject> {
+    match load_preferences(location) {
+        Ok(preferences) => Ok(LocalBlockSeed {
+            seed: match preferences.local_addr_seed {
+                Some(seed) => seed,
+                None => random_seed()?,
+            },
+            not_kept: None,
+        }),
+        Err(error) => Ok(LocalBlockSeed {
+            seed: random_seed()?,
+            not_kept: Some(error),
+        }),
+    }
+}
+
+/// Keeps `block` and `seed` in the preferences at `location`; returns why
+/// they could not be written, if they could not. Without a state directory
+/// nothing is written.
+pub fn save_local_block(
+    location: &StateLocation,
+    block: Ipv4Addr,
+    seed: [u8; 16],
+) -> Option<ErrorObject> {
+    location.path()?;
+    let mut preferences = match load_preferences(location) {
+        Ok(preferences) => preferences,
+        Err(error) => return Some(error),
+    };
+    if (preferences.local_block, preferences.local_addr_seed) == (Some(block), Some(seed)) {
+        return None;
+    }
+    preferences.local_block = Some(block);
+    preferences.local_addr_seed = Some(seed);
+    save_preferences(location, &preferences).err()
+}
+
+fn random_seed() -> Result<[u8; 16], ErrorObject> {
+    use ring::rand::SecureRandom;
+    let mut seed = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "No random bytes were available for the local address seed.",
+            )
+        })?;
+    Ok(seed)
+}
+
+/// Reads the saved local names of TUN mode; `None` when there are none.
+pub fn load_local_names(location: &StateLocation) -> Result<Option<Vec<u8>>, ErrorObject> {
+    use std::io::Read;
+    let Some(directory) = location.path() else {
+        return Ok(None);
+    };
+    let path = directory.join(LOCAL_NAMES_FILE);
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error("read", &path, error)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCAL_NAMES_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_error("read", &path, error))?;
+    if bytes.len() > MAX_LOCAL_NAMES_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The local names file {} is larger than {MAX_LOCAL_NAMES_BYTES} bytes.",
+                path.display()
+            ),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Writes the local names of TUN mode atomically. Does nothing in memory-only
+/// mode.
+pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    if bytes.len() > MAX_LOCAL_NAMES_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::Internal,
+            "The local names are larger than the file may be.",
+        ));
+    }
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))?;
+    let path = directory.join(LOCAL_NAMES_FILE);
+    sys::write_atomic_private(&path, bytes).map_err(|error| io_error("write", &path, error))
+}
+
+/// Writes the local names file off the caller's thread.
+///
+/// A new table arrives with every change of the peer names, and on a large
+/// network several can come in quick succession; only the latest one matters,
+/// so a table that is still waiting when a newer one arrives is skipped. The
+/// last table is on disk once the writer is dropped.
+pub struct LocalNamesWriter {
+    sender: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LocalNamesWriter {
+    /// A writer for the state directory, or `None` for a node without one.
+    pub fn start(location: &StateLocation) -> Option<Self> {
+        location.path()?;
+        let location = location.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let thread = std::thread::Builder::new()
+            .name("latchet-local-names".into())
+            .spawn(move || {
+                while let Ok(mut bytes) = receiver.recv() {
+                    while let Ok(newer) = receiver.try_recv() {
+                        bytes = newer;
+                    }
+                    if let Err(error) = save_local_names(&location, &bytes) {
+                        tracing::warn!(error = %error.message, "the local addresses of the peer names could not be saved; they may change after a restart");
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            sender: Some(sender),
+            thread: Some(thread),
+        })
+    }
+
+    /// Hands over the latest table.
+    pub fn save(&self, bytes: Vec<u8>) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(bytes);
+        }
+    }
+}
+
+impl Drop for LocalNamesWriter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The announced next server key, as it is persisted.
@@ -402,6 +668,7 @@ pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorOb
         NODE_KEY_FILE,
         SERVER_KEY_NEXT_FILE,
         NODE_CONFIG_FILE,
+        LOCAL_NAMES_FILE,
         latchet_proto::naming::PUBLISHED_FILE,
         latchet_proto::naming::PROXY_FILE,
         crate::lock::LOCK_STATE_FILE,
@@ -529,13 +796,12 @@ mod tests {
             node_id: key(1),
             name: NodeName::parse("laptop").expect("name"),
             control: "control.example:7000".to_owned(),
+            control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
             server_key: key(2),
-            network: NetworkInfo {
+            network: Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
                 suffix: "latchet.internal".to_owned(),
-                range: "100.64.0.0/10".parse().expect("range"),
             },
-            ip: Ipv4Addr::new(100, 64, 0, 2),
             lock_required: true,
         }
     }
@@ -555,14 +821,13 @@ mod tests {
         }
     }
 
-    /// The layouts of `state.json`, one per format version. Changing the
-    /// layout of [`NodeState`] (or of what it holds) without raising
-    /// [`STATE_VERSION`] and adding the new layout here fails this test: an
-    /// older release's file would otherwise be reported as damaged instead of
-    /// as written by another release.
+    /// The layout of `state.json` for each format version. A change to
+    /// [`NodeState`] fails this test until the layout is recorded here, so it is
+    /// never a surprise. A new member must be optional and read in place; only
+    /// a change that cannot be read that way raises [`STATE_VERSION`].
     const STATE_LAYOUTS: &[(u32, &str)] = &[(
         1,
-        "control ip lock_required name network network.id network.range network.suffix node_id server_key version",
+        "control control_fallbacks lock_required name network network.id network.suffix node_id server_key version",
     )];
 
     #[test]
@@ -580,8 +845,103 @@ mod tests {
             });
         assert_eq!(
             recorded.1, layout,
-            "the layout of state.json changed: raise STATE_VERSION and record the new layout in STATE_LAYOUTS"
+            "the layout of state.json changed: record the new layout in STATE_LAYOUTS (and raise STATE_VERSION only if an old file cannot be read in place)"
         );
+    }
+
+    #[test]
+    fn a_state_file_from_a_newer_release_with_more_members_still_loads() {
+        let path = directory("newer-state");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        let mut newer: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        newer["added_later"] = serde_json::json!({"anything": [1, 2]});
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&newer).expect("encode"),
+        )
+        .expect("write");
+        assert_eq!(load(&location).expect("load"), Some(sample_state()));
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_state_file_from_0_1_1_loads_and_drops_the_address() {
+        let path = directory("from-0-1-1");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        old["ip"] = "100.64.0.2".into();
+        old["network"]["range"] = "100.64.0.0/10".into();
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&old).expect("encode"),
+        )
+        .expect("write");
+        let loaded = load(&location).expect("load").expect("state");
+        assert_eq!(loaded, sample_state());
+        save(&location, &loaded).expect("save again");
+        let text = fs::read_to_string(path.join(STATE_FILE)).expect("read");
+        assert!(!text.contains("\"ip\""), "{text}");
+        assert!(!text.contains("range"), "{text}");
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_state_file_without_a_range_loads() {
+        let path = directory("no-range");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        let old: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        assert!(old["network"].get("range").is_none());
+        assert_eq!(load(&location).expect("load"), Some(sample_state()));
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_state_file_with_only_one_control_endpoint_still_loads() {
+        let path = directory("single-control");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        old.as_object_mut()
+            .expect("object")
+            .remove("control_fallbacks");
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&old).expect("encode"),
+        )
+        .expect("write");
+        let loaded = load(&location).expect("load").expect("state");
+        assert!(loaded.control_fallbacks.is_empty());
+        let endpoints = loaded.endpoints().expect("endpoints");
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].to_string(), "control.example:7000");
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_endpoint_list_keeps_its_order_and_its_bound() {
+        let state = sample_state();
+        let all = state.endpoints().expect("endpoints");
+        assert_eq!(
+            all.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["control.example:7000", "198.51.100.7:7000"]
+        );
+        let mut too_many = state.clone();
+        too_many.control_fallbacks =
+            vec!["198.51.100.7:7000".to_owned(); MAX_JOIN_TOKEN_ENDPOINTS + 1];
+        assert_eq!(
+            too_many.endpoints().unwrap_err().code,
+            ErrorCode::StateCorrupt
+        );
+        let mut bad = state;
+        bad.control_fallbacks = vec!["not an endpoint".to_owned()];
+        assert_eq!(bad.endpoints().unwrap_err().code, ErrorCode::StateCorrupt);
     }
 
     #[test]
@@ -591,14 +951,10 @@ mod tests {
         save(&location, &sample_state()).expect("save");
         assert!(load(&location).expect("load").is_some());
 
-        // The format of release 0.1.0: version 1 and no network range.
+        // A format older than the first one this release reads.
         let mut old: serde_json::Value =
             serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
-        old["version"] = 1.into();
-        old["network"]
-            .as_object_mut()
-            .expect("network")
-            .remove("range");
+        old["version"] = 0.into();
         fs::write(
             path.join(STATE_FILE),
             serde_json::to_vec(&old).expect("encode"),
@@ -632,8 +988,7 @@ mod tests {
         fs::write(path.join(STATE_FILE), b"{ not json").expect("write");
         assert_eq!(load(&location).unwrap_err().code, ErrorCode::StateCorrupt);
         old["version"] = STATE_VERSION.into();
-        old["network"]["range"] = "100.64.0.0/10".into();
-        old["ip"] = 7.into();
+        old["name"] = 7.into();
         fs::write(
             path.join(STATE_FILE),
             serde_json::to_vec(&old).expect("encode"),
@@ -667,13 +1022,19 @@ mod tests {
             tun: true,
             gateway: true,
             local_proxy: Some("127.0.0.1:7378".parse().expect("addr")),
+            local_block: Some("198.19.0.0".parse().expect("block")),
+            local_addr_seed: Some([0xab; 16]),
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);
         // A new registration of the same key keeps the choice; logging out forgets it.
         clear_registration(&location).expect("logout");
         assert!(!load_preferences(&location).expect("after logout").router);
+        // A member this release does not know came from a newer one: a rollback
+        // still reads the file and ignores it.
         fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":true,\"x\":1}").expect("write");
+        assert!(load_preferences(&location).expect("newer file").router);
+        fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":\"yes\"}").expect("write");
         assert_eq!(
             load_preferences(&location).unwrap_err().code,
             ErrorCode::StateCorrupt
@@ -694,6 +1055,63 @@ mod tests {
         )
         .expect("memory save");
         assert!(!load_preferences(&memory).expect("memory load").router);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn preferences_keep_the_block_and_seed_and_old_files_still_load() {
+        let path = directory("block-seed");
+        let location = StateLocation::directory(&path);
+        let seed: [u8; 16] = std::array::from_fn(|index| index as u8 * 17);
+        let chosen = NodePreferences {
+            local_block: Some("10.213.0.0".parse().expect("block")),
+            local_addr_seed: Some(seed),
+            ..NodePreferences::default()
+        };
+        save_preferences(&location, &chosen).expect("save");
+        assert_eq!(load_preferences(&location).expect("load"), chosen);
+        // The file spells the block in dotted form and the seed as 32 hex digits.
+        let text = fs::read_to_string(path.join(NODE_CONFIG_FILE)).expect("read");
+        assert!(text.contains("\"local_block\":\"10.213.0.0\""), "{text}");
+        assert!(
+            text.contains("\"local_addr_seed\":\"00112233445566778899aabbccddeeff\""),
+            "{text}"
+        );
+        // Unset fields are not written.
+        save_preferences(&location, &NodePreferences::default()).expect("save default");
+        let text = fs::read_to_string(path.join(NODE_CONFIG_FILE)).expect("read");
+        assert!(!text.contains("local_"), "{text}");
+        // A file from before these fields reads with both empty.
+        fs::write(
+            path.join(NODE_CONFIG_FILE),
+            b"{\"router\":true,\"tun\":true,\"local_proxy\":\"127.0.0.1:7378\"}",
+        )
+        .expect("write");
+        let old = load_preferences(&location).expect("old file");
+        assert!(old.router && old.tun);
+        assert_eq!((old.local_block, old.local_addr_seed), (None, None));
+        // A seed of the wrong length or alphabet is damage, not a short seed.
+        for bad in ["\"00ff\"", "\"zz112233445566778899aabbccddeeff\""] {
+            fs::write(
+                path.join(NODE_CONFIG_FILE),
+                format!("{{\"local_addr_seed\":{bad}}}"),
+            )
+            .expect("write");
+            assert_eq!(
+                load_preferences(&location).unwrap_err().code,
+                ErrorCode::StateCorrupt
+            );
+        }
+        // A local proxy on an address other machines reach is refused.
+        fs::write(
+            path.join(NODE_CONFIG_FILE),
+            b"{\"local_proxy\":\"0.0.0.0:7378\"}",
+        )
+        .expect("write");
+        assert_eq!(
+            load_preferences(&location).unwrap_err().code,
+            ErrorCode::StateCorrupt
+        );
         let _ = fs::remove_dir_all(&path);
     }
 
@@ -751,5 +1169,115 @@ mod tests {
         save_server_key_next(&location, &record).expect("save is a no-op");
         assert_eq!(load_server_key_next(&location).expect("load"), None);
         clear_server_key_next(&location).expect("clear is a no-op");
+    }
+
+    #[test]
+    fn the_local_address_seed_is_random_and_kept() {
+        let path = directory("local-seed");
+        let location = StateLocation::directory(&path);
+        let block: Ipv4Addr = "100.127.0.0".parse().expect("block");
+        let first = keep_local_block(&location, block).expect("seed");
+        assert!(first.not_kept.is_none());
+        assert_ne!(first.seed, [0; 16]);
+        let saved = load_preferences(&location).expect("preferences");
+        assert_eq!(saved.local_block, Some(block));
+        assert_eq!(saved.local_addr_seed, Some(first.seed));
+        // Another block keeps the seed; only the block changes.
+        let other: Ipv4Addr = "198.19.0.0".parse().expect("block");
+        let second = keep_local_block(&location, other).expect("seed");
+        assert_eq!(second.seed, first.seed);
+        assert_eq!(
+            load_preferences(&location)
+                .expect("preferences")
+                .local_block,
+            Some(other)
+        );
+        // Two directories get two seeds.
+        let elsewhere = directory("local-seed-other");
+        let third = keep_local_block(&StateLocation::directory(&elsewhere), block).expect("seed");
+        assert_ne!(third.seed, first.seed);
+        let _ = fs::remove_dir_all(&path);
+        let _ = fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn reading_the_seed_writes_nothing_until_the_block_is_kept() {
+        let path = directory("local-seed-read");
+        let location = StateLocation::directory(&path);
+        let block: Ipv4Addr = "198.19.0.0".parse().expect("block");
+        let read = local_addr_seed(&location).expect("seed");
+        assert!(read.not_kept.is_none());
+        assert!(!path.join(NODE_CONFIG_FILE).exists());
+        assert!(save_local_block(&location, block, read.seed).is_none());
+        let saved = load_preferences(&location).expect("preferences");
+        assert_eq!(saved.local_block, Some(block));
+        assert_eq!(saved.local_addr_seed, Some(read.seed));
+        assert_eq!(local_addr_seed(&location).expect("seed").seed, read.seed);
+        assert!(save_local_block(&StateLocation::Memory, block, read.seed).is_none());
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_damaged_preferences_file_is_not_written_over_for_the_seed() {
+        let path = directory("local-seed-damaged");
+        let location = StateLocation::directory(&path);
+        fs::write(path.join(NODE_CONFIG_FILE), b"{not json").expect("write");
+        let block: Ipv4Addr = "100.127.0.0".parse().expect("block");
+        let result = keep_local_block(&location, block).expect("seed");
+        assert!(result.not_kept.is_some());
+        assert_eq!(
+            fs::read(path.join(NODE_CONFIG_FILE)).expect("read"),
+            b"{not json"
+        );
+        let memory = keep_local_block(&StateLocation::Memory, block).expect("seed");
+        assert!(memory.not_kept.is_none());
+        assert_ne!(memory.seed, result.seed);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_local_names_file_is_bounded_and_cleared_on_logout() {
+        let path = directory("local-names");
+        let location = StateLocation::directory(&path);
+        assert_eq!(load_local_names(&location).expect("load"), None);
+        save_local_names(&location, b"table").expect("save");
+        assert_eq!(
+            load_local_names(&location).expect("load").as_deref(),
+            Some(&b"table"[..])
+        );
+        fs::write(
+            path.join(LOCAL_NAMES_FILE),
+            vec![b'x'; MAX_LOCAL_NAMES_BYTES + 1],
+        )
+        .expect("write");
+        assert_eq!(
+            load_local_names(&location).expect_err("too large").code,
+            ErrorCode::StateCorrupt
+        );
+        assert!(save_local_names(&location, &vec![b'x'; MAX_LOCAL_NAMES_BYTES + 1]).is_err());
+        clear_registration(&location).expect("clear");
+        assert!(!path.join(LOCAL_NAMES_FILE).exists());
+        assert_eq!(
+            load_local_names(&StateLocation::Memory).expect("load"),
+            None
+        );
+        assert!(LocalNamesWriter::start(&StateLocation::Memory).is_none());
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_local_names_writer_leaves_the_latest_table_on_disk() {
+        let path = directory("local-names-writer");
+        let location = StateLocation::directory(&path);
+        let writer = LocalNamesWriter::start(&location).expect("a writer");
+        for round in 0..50 {
+            writer.save(format!("table {round}").into_bytes());
+        }
+        drop(writer);
+        assert_eq!(
+            load_local_names(&location).expect("load").as_deref(),
+            Some(&b"table 49"[..])
+        );
+        let _ = fs::remove_dir_all(&path);
     }
 }

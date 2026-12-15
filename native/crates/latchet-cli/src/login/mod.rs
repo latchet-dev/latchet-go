@@ -394,21 +394,57 @@ fn clip(text: &str, limit: usize) -> String {
         .collect()
 }
 
+/// Longest network ID the sign-in server accepts as a hint.
+const NETWORK_HINT_MAX: usize = 64;
+
+/// Checks the text given to `--network`: an ID starts with a letter or digit
+/// and contains only letters, digits, dashes and underscores, so nothing odd
+/// (or looking like another CLI flag) reaches the request.
+pub fn parse_network_hint(raw: &str) -> Result<String, String> {
+    if raw
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+        && raw.len() <= NETWORK_HINT_MAX
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        Ok(raw.to_owned())
+    } else {
+        Err("a network ID starts with a letter or digit and uses letters, digits, dashes and underscores only, up to 64 characters; copy it from the panel".to_owned())
+    }
+}
+
 /// The request body of the authorize call.
-pub fn authorize_body() -> String {
+///
+/// `kind` and `network` are sent only when the installer was told them; the
+/// account infers the kind of a node that does not say, and the person picks
+/// the network when none is hinted.
+pub fn authorize_body(kind: Option<&str>, network: Option<&str>) -> String {
     let hostname = clip(&latchet_core::control::hostname(), 100);
-    json!({
+    let mut body = json!({
         "hostname": if hostname.is_empty() { "unknown".to_owned() } else { hostname },
         "os": clip(&latchet_core::control::platform_os(), 32),
         "arch": clip(&latchet_core::control::platform_arch(), 32),
         "version": clip(naming::PRODUCT_VERSION, 64),
-    })
-    .to_string()
+    });
+    if let Some(kind) = kind {
+        body["kind"] = json!(kind);
+    }
+    if let Some(network) = network {
+        body["network"] = json!(network);
+    }
+    body.to_string()
 }
 
-async fn authorize(server: &Server) -> Result<Authorization, ErrorObject> {
+async fn authorize(
+    server: &Server,
+    kind: Option<&str>,
+    network: Option<&str>,
+) -> Result<Authorization, ErrorObject> {
     let response = server
-        .post_json(AUTHORIZE_PATH, &authorize_body())
+        .post_json(AUTHORIZE_PATH, &authorize_body(kind, network))
         .await
         .map_err(|error| connect_error(server, &error))?;
     match response.status {
@@ -467,22 +503,50 @@ pub fn approved_json(grant: &Grant) -> Value {
     })
 }
 
+/// The options of `latchet login` that are about the sign-in itself.
+pub struct LoginOptions<'a> {
+    /// Print the link and code without opening a browser.
+    pub no_browser: bool,
+    /// Where an installer wants the join key saved.
+    pub env_file: Option<PathBuf>,
+    /// The kind of node the installer says this is.
+    pub kind: Option<&'a str>,
+    /// The network the installer came from, offered to the person as the default choice.
+    pub network: Option<&'a str>,
+}
+
 /// What `latchet login` does after the options are known.
 pub async fn login_command(
     server: &str,
-    no_browser: bool,
-    env_file: Option<PathBuf>,
+    options: LoginOptions<'_>,
     mut args: UpArgs,
     state_dir: PathBuf,
     join: Option<String>,
     json_output: bool,
 ) -> Result<ExitCode, ErrorObject> {
+    let LoginOptions {
+        no_browser,
+        env_file,
+        kind,
+        network,
+    } = options;
     if join.is_some() || args.join_file.is_some() {
+        let hint = if join.is_some()
+            && std::env::var_os("LATCHET_JOIN").is_some_and(|v| !v.is_empty())
+        {
+            if crate::sys::proxy_detect::powershell_default() {
+                "LATCHET_JOIN is set in your environment. Unset it (`Remove-Item Env:LATCHET_JOIN`) to sign in with a browser, or use `latchet up` with the key."
+            } else {
+                "LATCHET_JOIN is set in your environment. Unset it (`unset LATCHET_JOIN`) to sign in with a browser, or use `latchet up` with the key."
+            }
+        } else {
+            "Use latchet up with the key, or leave the key out to sign in."
+        };
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
             "latchet login signs in with your account, so it takes no join key.",
         )
-        .with_hint("Use latchet up with the key, or leave the key out to sign in."));
+        .with_hint(hint));
     }
     let server = Server::parse(server).map_err(|reason| {
         ErrorObject::new(
@@ -496,7 +560,7 @@ pub async fn login_command(
     })?;
     refuse_if_already_a_node(&state_dir, args.ephemeral).await?;
 
-    let authorization = authorize(&server).await?;
+    let authorization = authorize(&server, kind, network).await?;
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {
@@ -571,9 +635,7 @@ async fn refuse_if_already_a_node(
             ErrorCode::InvalidArgument,
             "This machine is already a node.",
         )
-        .with_hint(
-            "To sign in as a new node, run latchet down --logout first, then latchet login.",
-        ));
+        .with_hint("To sign in as a new node, run latchet logout first, then latchet login."));
     }
     Ok(())
 }
@@ -890,11 +952,40 @@ mod tests {
 
     #[test]
     fn the_authorize_body_fits_the_server_limits() {
-        let body: Value = serde_json::from_str(&authorize_body()).expect("json");
+        let body: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
         for (name, limit) in [("hostname", 100), ("os", 32), ("arch", 32), ("version", 64)] {
             let text = body[name].as_str().expect(name);
             assert!(!text.is_empty() && text.len() <= limit, "{name}");
         }
+    }
+
+    #[test]
+    fn the_authorize_body_carries_a_kind_only_when_given() {
+        let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        assert!(plain.get("kind").is_none());
+        let server: Value =
+            serde_json::from_str(&authorize_body(Some("server"), None)).expect("json");
+        assert_eq!(server["kind"], "server");
+    }
+
+    #[test]
+    fn the_authorize_body_carries_a_network_only_when_given() {
+        let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        assert!(plain.get("network").is_none());
+        let hinted: Value =
+            serde_json::from_str(&authorize_body(None, Some("0b6f-AB_9"))).expect("json");
+        assert_eq!(hinted["network"], "0b6f-AB_9");
+    }
+
+    #[test]
+    fn a_network_hint_must_be_a_plain_id() {
+        assert!(parse_network_hint("3f2b8c1e-9d4a-4c6e-8f10-2a7b5d9e0c11").is_ok());
+        assert!(parse_network_hint("").is_err());
+        assert!(parse_network_hint("a b").is_err());
+        assert!(parse_network_hint("a;b").is_err());
+        assert!(parse_network_hint("-abc").is_err());
+        assert!(parse_network_hint("--env-file").is_err());
+        assert!(parse_network_hint(&"a".repeat(65)).is_err());
     }
 
     #[test]

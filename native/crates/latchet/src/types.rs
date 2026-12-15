@@ -7,7 +7,7 @@
 //! older SDK. That is why every one of them is `#[non_exhaustive]`.
 
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr};
 
 use latchet_core::gateway as core_gateway;
 use latchet_core::node as core_node;
@@ -148,9 +148,9 @@ impl std::str::FromStr for NodeId {
 
 /// What a dial accepts as a destination.
 ///
-/// Build one from a string (`"db"`, `"db.<suffix>"`, a 64 character node id or
-/// an overlay address), from a [NodeId] or from an [Ipv4Addr]. Every call that
-/// takes a target accepts those values directly.
+/// Build one from a string (`"db"`, `"db.<suffix>"` or a 64 character node id)
+/// or from a [NodeId]. Every call that takes a target accepts those values
+/// directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target(pub(crate) core_node::Target);
 
@@ -184,12 +184,6 @@ impl From<NodeId> for Target {
     }
 }
 
-impl From<Ipv4Addr> for Target {
-    fn from(ip: Ipv4Addr) -> Self {
-        Self(ip.into())
-    }
-}
-
 /// The network a node joined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -201,7 +195,7 @@ pub struct NetworkInfo {
 }
 
 impl NetworkInfo {
-    pub(crate) fn from_core(network: proto_control::NetworkInfo) -> Self {
+    pub(crate) fn from_core(network: proto_netmap::Network) -> Self {
         Self {
             id: network.id.to_string(),
             suffix: network.suffix,
@@ -219,8 +213,8 @@ pub struct PeerInfo {
     pub name: String,
     /// The tags the network gave the peer.
     pub tags: Vec<String>,
-    /// The peer's overlay address.
-    pub ip: Ipv4Addr,
+    /// The peer's network address.
+    pub ip6: Ipv6Addr,
 }
 
 impl PeerInfo {
@@ -233,7 +227,7 @@ impl PeerInfo {
                 .iter()
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
-            ip: peer.ip,
+            ip6: peer.ip6,
         }
     }
 }
@@ -389,8 +383,8 @@ pub struct Status {
     pub node_id: NodeId,
     /// The name the network assigned, once registered.
     pub name: Option<String>,
-    /// The overlay address the network assigned, once registered.
-    pub ip: Option<Ipv4Addr>,
+    /// This node's network address, once registered.
+    pub ip6: Option<Ipv6Addr>,
     /// The network this node joined, once registered.
     pub network: Option<NetworkInfo>,
     /// Version of the network map in force, zero before the first map.
@@ -408,7 +402,7 @@ impl Status {
             state: ConnectionState::from_core(status.state),
             node_id: NodeId::from_core(status.node_id),
             name: status.name.map(|name| name.as_str().to_owned()),
-            ip: status.ip,
+            ip6: status.ip6,
             network: status.network.map(NetworkInfo::from_core),
             map_version: status.map_version,
             control_kx: status.control_kx,

@@ -140,6 +140,9 @@ pub struct Report {
     /// Notice shown when doctor is not querying a live daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// How applications on this host reach the network, as status reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::daemon::view::AccessView>,
     /// The checks in output order.
     pub checks: Vec<Check>,
 }
@@ -208,14 +211,11 @@ pub struct DiagnosticControl {
     pub tun_mode: Option<String>,
 }
 
-/// Redacted path summary for one visible peer (overlay addresses and path state only).
+/// Redacted path summary for one visible peer (IPv6 address and path state only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiagnosticPeerPath {
-    /// Peer IPv4 overlay address.
-    pub ip: String,
-    /// Peer IPv6 overlay address, when assigned.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip6: Option<String>,
+    /// Peer IPv6 overlay address.
+    pub ip6: String,
     /// Whether the peer currently holds a control connection.
     pub online: bool,
     /// Selected path class (`direct` or `relay:<id>`), when established.
@@ -269,7 +269,7 @@ pub struct DiagnosticReport {
     pub ok: bool,
     /// Control-plane connection summary.
     pub control: DiagnosticControl,
-    /// Visible peer path states (overlay addresses and path/RTT only).
+    /// Visible peer path states (IPv6 address and path/RTT only).
     pub paths: Vec<DiagnosticPeerPath>,
     /// Doctor checks after secret/path redaction.
     pub checks: Vec<Check>,
@@ -314,8 +314,7 @@ impl DiagnosticReport {
         }
         for peer in snapshot.peers.iter().take(MAX_DIAGNOSTIC_PEERS) {
             paths.push(DiagnosticPeerPath {
-                ip: redact_sensitive_text(&peer.ip),
-                ip6: peer.ip6.as_deref().map(redact_sensitive_text),
+                ip6: redact_sensitive_text(&peer.ip6),
                 online: peer.online,
                 path: peer.path.as_deref().map(redact_sensitive_text),
                 rtt_ms: peer.rtt_ms,
@@ -818,15 +817,18 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     for (node, port) in &inputs.targets {
         checks.push(connect_check(node, *port, prober).await);
     }
-    checks.extend(route_checks(&inputs.snapshot));
+    checks.extend(route_checks(&inputs.snapshot, registered));
+    checks.extend(access_checks(&inputs.snapshot));
     checks.extend(tun_checks(&inputs.snapshot));
     checks.extend(dns_checks(&inputs.snapshot));
     let ok = checks.iter().all(|check| check.verdict != Verdict::Fail);
+    let access = &inputs.snapshot.status.access;
     Report {
         ok,
         mode: inputs.mode,
         temporary_node: false,
         notice: None,
+        access: (!access.mode.is_empty()).then(|| access.clone()),
         checks,
     }
 }
@@ -845,7 +847,9 @@ fn token_check(inputs: &Inputs) -> Check {
             "token",
             ErrorCode::JoinSecretRequired,
             String::from("No join key or saved identity."),
-            String::from("Set LATCHET_JOIN or pass --join, then retry."),
+            String::from(
+                "Run latchet login to sign in with your account, or set LATCHET_JOIN / pass --join.",
+            ),
         ),
         TokenState::Invalid => Check::fail(
             "token",
@@ -877,10 +881,9 @@ fn control_check(snapshot: &DoctorSnapshot) -> Check {
     let control = &snapshot.status.control;
     match control.state.as_str() {
         "registered" => {
-            let who = match (&snapshot.status.name, &snapshot.status.ip) {
-                (Some(name), Some(ip)) => format!("{name} ({ip})"),
-                (Some(name), None) => name.clone(),
-                _ => snapshot.status.node.clone(),
+            let who = match &snapshot.status.name {
+                Some(name) => name.clone(),
+                None => snapshot.status.node.clone(),
             };
             Check::ok(
                 "control",
@@ -1188,8 +1191,10 @@ fn policy_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
         return Check::fail_with(
             "policy",
             ErrorCode::PolicyDenied,
-            String::from("No policy rule includes this node."),
-            String::from("Add an allow rule for this node, then retry."),
+            String::from("No other nodes are visible to this node."),
+            String::from(
+                "If this is the first node in the network, add a second one; otherwise check that a policy rule allows this node, then retry.",
+            ),
         );
     }
     let peer_phrase = if snapshot.peers.len() == 1 {
@@ -1213,6 +1218,9 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
         );
     }
     let mut probes = 0usize;
+    // A port the policy keeps this node away from is the default, not a fault:
+    // the map lists every port a peer publishes, whoever may reach it.
+    let mut denied = 0usize;
     for peer in &snapshot.peers {
         for service in &peer.services {
             if probes >= MAX_SERVICE_PROBES {
@@ -1221,6 +1229,10 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
             probes += 1;
             let probe = match prober.dial(&peer.name, service.port, &service.proto).await {
                 Ok(probe) => probe,
+                Err(error) if error.code == ErrorCode::PolicyDenied => {
+                    denied += 1;
+                    continue;
+                }
                 Err(error) => {
                     return Check::fail_with(
                         "services",
@@ -1239,16 +1251,7 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
             };
             match probe.result.as_str() {
                 "ok" => {}
-                "policy_denied" => {
-                    return Check::fail(
-                        "services",
-                        ErrorCode::PolicyDenied,
-                        format!(
-                            "The policy does not allow this node to reach {}:{}.",
-                            peer.name, service.port
-                        ),
-                    )
-                }
+                "policy_denied" => denied += 1,
                 "port_not_published" => {
                     return Check::fail(
                         "services",
@@ -1280,16 +1283,18 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
         1 => String::from("This node publishes one port"),
         count => format!("This node publishes {count} ports"),
     };
-    match probes {
-        0 => Check::ok(
-            "services",
-            format!("{local}; no peer publishes a port to probe."),
-        ),
-        count => Check::ok(
-            "services",
-            format!("{local}; {count} published peer ports answered."),
-        ),
+    let answered = probes - denied;
+    let mut message = match probes {
+        0 => format!("{local}; no peer publishes a port to probe"),
+        _ => format!("{local}; {answered} published peer ports answered"),
+    };
+    if denied > 0 {
+        message.push_str(&format!(
+            ", {denied} not allowed by the policy (access is denied by default)"
+        ));
     }
+    message.push('.');
+    Check::ok("services", message)
 }
 
 async fn connect_check(node: &str, port: u16, prober: &dyn Prober) -> Check {
@@ -1608,7 +1613,21 @@ async fn proxy_check(snapshot: &DoctorSnapshot, settings: &ProxySettings) -> Che
 /// nothing through a router. The dangerous state is a node the policy routes
 /// connections through that was started without the router role, because every
 /// such request is refused and nothing else in the output says why.
-fn route_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+fn route_checks(snapshot: &DoctorSnapshot, registered: bool) -> Vec<Check> {
+    if !registered {
+        return vec![
+            Check::warn(
+                "routes",
+                String::from("Skipped: the node has no network map."),
+                String::from("Fix the control plane check above first."),
+            ),
+            Check::warn(
+                "router",
+                String::from("Skipped: the node has no network map."),
+                String::from("Fix the control plane check above first."),
+            ),
+        ];
+    }
     let mut checks = Vec::new();
     if snapshot.routes.is_empty() {
         checks.push(Check::ok(
@@ -1693,13 +1712,64 @@ fn route_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
     checks
 }
 
+/// Whether TUN mode runs as asked, the block moves of this run and the name
+/// resolution notes.
+fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+    use crate::tun_names::NoteLevel;
+    let mut checks = Vec::new();
+    let access = &snapshot.status.access;
+    if let Some(line) = access.fallback_line() {
+        // The daemon wrote the hint status shows; doctor gives the same one.
+        let hint = access
+            .hint
+            .clone()
+            .unwrap_or_else(|| String::from(crate::sys::tun::FALLBACK_DEVICE_HINT));
+        checks.push(Check::warn(
+            "tun-access",
+            format!("{line} The next start tries TUN mode again."),
+            hint,
+        ));
+    }
+    if let Some(tun) = &snapshot.status.tun {
+        if !tun.moves.is_empty() {
+            checks.push(Check::ok("tun-block", tun.moves.join(" ")));
+        }
+        for note in &tun.checks.notes {
+            let text = crate::cli::note_text(note);
+            checks.push(match note.level {
+                NoteLevel::Error => Check::fail_with(
+                    "tun-names",
+                    ErrorCode::IoError,
+                    text,
+                    if note.todo.is_empty() {
+                        String::from("Check the hosts file and the DNS settings of this machine.")
+                    } else {
+                        note.todo.clone()
+                    },
+                ),
+                NoteLevel::Hint if note.todo.is_empty() => Check::ok("tun-names", text),
+                NoteLevel::Hint => Check::warn("tun-names", text, note.todo.clone()),
+            });
+        }
+    }
+    checks
+}
+
 /// The TUN address conflict checks.
 ///
 /// With TUN mode running the daemon's live findings are reported; without it the
 /// doctor says what enabling TUN mode would run into, as a warning because
 /// nothing is broken yet.
 fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
-    const HINT_CONFLICT: &str = "Use the library API or the local proxy instead of TUN mode (they are not affected by address conflicts), or ask the network admin to give the network a different address range.";
+    tun_checks_with(snapshot, &crate::sys::host_net::ipv6_disabled)
+}
+
+/// [tun_checks] with the live IPv6 state of the host given by `ipv6_now`,
+/// which gets the TUN device's name when a bridge runs.
+fn tun_checks_with(
+    snapshot: &DoctorSnapshot,
+    ipv6_now: &dyn Fn(Option<&str>) -> Option<bool>,
+) -> Vec<Check> {
     let mut checks = Vec::new();
     let (active, found) = match (&snapshot.status.tun, &snapshot.tun_check) {
         (Some(tun), _) => (true, &tun.checks),
@@ -1723,15 +1793,15 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
                 "tun-addr",
                 ErrorCode::InvalidArgument,
                 format!("The addresses TUN mode uses clash with this host: {text}."),
-                String::from(HINT_CONFLICT),
+                String::from(crate::tun_check::conflict_hint(&found.conflicts)),
             ));
         } else {
             checks.push(Check::warn(
                 "tun-addr",
                 format!(
-                    "TUN mode would be refused because its addresses clash with this host: {text}."
+                    "TUN mode would fall back to the local proxy because every local address block is taken on this host: {text}."
                 ),
-                String::from(HINT_CONFLICT),
+                String::from(crate::tun_check::conflict_hint(&found.conflicts)),
             ));
         }
     } else {
@@ -1768,18 +1838,18 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
             EgressState::Ok => checks.push(Check::ok(
                 "tun-egress",
                 format!(
-                    "Traffic to {} of {} overlay addresses enters the TUN device as it should.",
+                    "Traffic to {} of {} local addresses enters the TUN device as it should.",
                     egress.checked, egress.total
                 ),
             )),
             EgressState::Pending => checks.push(Check::ok(
                 "tun-egress",
-                String::from("The route check for overlay traffic has not finished yet."),
+                String::from("The route check for traffic to the local addresses has not finished yet."),
             )),
             EgressState::NotChecked => checks.push(Check::ok(
                 "tun-egress",
                 String::from(
-                    "Which interface overlay traffic leaves through was not checked on this platform.",
+                    "Which interface traffic to the local addresses leaves through was not checked on this platform.",
                 ),
             )),
             EgressState::Error => {
@@ -1793,25 +1863,44 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
                 checks.push(Check::fail_with(
                     "tun-egress",
                     ErrorCode::IoError,
-                    format!("Overlay traffic does not enter the TUN device and would leave this host without Latchet's encryption: {text}."),
+                    format!("Traffic to the local addresses does not enter the TUN device and would leave this host without Latchet's encryption: {text}."),
                     String::from("Another VPN or a policy routing rule (ip rule) takes these addresses. Remove that rule or stop the other VPN, or use the library API or the local proxy instead of TUN mode."),
                 ));
             }
         }
     }
-    match found.ipv6_disabled {
+    // IPv6 is read now, not from the daemon's last look: it can be switched
+    // off or on while the daemon runs, and the daemon only has the IPv6
+    // address it was started with.
+    let running = snapshot.status.tun.as_ref();
+    let ipv6_disabled = match running {
+        Some(tun) => ipv6_now(Some(&tun.device)).or(found.ipv6_disabled),
+        None => found.ipv6_disabled,
+    };
+    match ipv6_disabled {
         Some(true) => checks.push(Check::warn(
             "tun-ipv6",
             String::from(
-                "IPv6 is disabled on this host, so IPv6 overlay addresses cannot be routed through the TUN device.",
+                "IPv6 is disabled on this host, so the IPv6 addresses of other nodes cannot be routed through the TUN device.",
             ),
             String::from(
-                "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to use IPv6 overlay addresses; IPv4 overlay traffic still works.",
+                "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to reach nodes by their IPv6 address, then restart the daemon: it takes its IPv6 address only when it starts. Names work without it.",
             ),
         )),
+        Some(false) if running.is_some_and(|tun| tun.ip6_prefix.is_none()) => {
+            checks.push(Check::warn(
+                "tun-ipv6",
+                String::from(
+                    "IPv6 is enabled on this host, but this run has no IPv6 address on the TUN device, so the IPv6 addresses of other nodes are not reachable.",
+                ),
+                String::from(
+                    "Restart the daemon: it takes its IPv6 address only when it starts. Names and IPv4 work without it.",
+                ),
+            ))
+        }
         Some(false) => checks.push(Check::ok(
             "tun-ipv6",
-            String::from("IPv6 is enabled on this host for IPv6 overlay addresses."),
+            String::from("IPv6 is enabled on this host for the IPv6 addresses of other nodes."),
         )),
         None => {}
     }
@@ -1844,6 +1933,24 @@ fn dns_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
         );
     }
     match tun.dns.as_str() {
+        // The connection was made but another program's entry keeps the
+        // network's domain, so only the hosts file names the peers.
+        "hosts" if tun.checks.dns_unused.is_some() => {
+            let reason = tun.checks.dns_unused.as_deref().unwrap_or_default();
+            checks.push(Check::warn(
+                "tun-dns",
+                format!("The DNS answerer is not connected to the system resolver: {reason}."),
+                String::from("Remove the other program's entry for the network's domain, then restart the daemon; see the tun-names line for the file or rule."),
+            ));
+        }
+        // Connected to systemd-resolved, but the C library does not ask it.
+        "hosts" if tun.checks.libc_skips_resolver => {
+            checks.push(Check::warn(
+                "tun-dns",
+                String::from("The DNS answerer is connected to systemd-resolved, but programs on this machine that use the C library (curl, ssh, browsers and most others) do not ask systemd-resolved, so for them only the hosts file names the peers. Programs that ask systemd-resolved (resolvectl, systemd services) get every name."),
+                String::from("Link /etc/resolv.conf to the stub file (ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf), or add resolve to the hosts line of /etc/nsswitch.conf; then every program gets every name."),
+            ));
+        }
         "off" | "" => {
             if !dns_only.is_empty() {
                 checks.push(Check::warn(
@@ -1881,7 +1988,7 @@ fn dns_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
         checks.push(Check::warn(
             "tun-dns-containers",
             String::from("Docker runs on this machine, and its containers cannot see the DNS answerer of this host."),
-            String::from("Start the daemon with --dns --dns-listen <bridge address>:53 and set \"dns\" in Docker's daemon.json to that address, or use the library API or a proxy inside the container."),
+            String::from("Start the daemon with --dns --dns-listen <bridge address>:53 and set \"dns\" in Docker's daemon.json to that address alone (it passes public names on to this host's name servers), or use the library API or a proxy inside the container."),
         ));
     }
     checks
@@ -1971,7 +2078,7 @@ pub async fn node_report_with_snapshot(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
-    let snapshot = doctor_snapshot(node, state_dir, "", &publications, None, started);
+    let snapshot = doctor_snapshot(node, state_dir, "", &publications, None, None, started);
     let prober = NodeProber::new(node.clone());
     let report = report(
         Inputs {
@@ -2064,19 +2171,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_control_plane_notice_is_a_status_member_only_when_there_is_one() {
+        let mut view = status(registered(), 0);
+        let plain = serde_json::to_value(&view).expect("status json");
+        assert!(plain.get("notice").is_none());
+        view.notice = Some(String::from("Version 0.1 stops working on 2027-06-01."));
+        let with = serde_json::to_value(&view).expect("status json");
+        assert_eq!(with["notice"], "Version 0.1 stops working on 2027-06-01.");
+    }
+
     fn status(control: ControlView, peers: usize) -> StatusView {
         StatusView {
             version: String::from("test"),
             commit: None,
             node: String::from("ab").repeat(32),
             name: Some(String::from("a")),
-            ip: Some(String::from("100.64.0.5")),
             ip6: None,
             network: Some(NetworkView {
                 id: String::from("x").repeat(22),
                 suffix: String::from("latchet.internal"),
             }),
             control_kx: None,
+            notice: None,
             ready: control.is_registered(),
             control,
             map_version: 3,
@@ -2088,6 +2205,7 @@ mod tests {
             router: false,
             routes_waiting: Vec::new(),
             tun: None,
+            access: Default::default(),
             saved: Default::default(),
             settings: None,
         }
@@ -2097,8 +2215,7 @@ mod tests {
         SelfView {
             key: String::from("ab").repeat(32),
             name: String::from("a"),
-            ip: String::from("100.64.0.5"),
-            ip6: None,
+            ip6: String::from("fd88:833a:6602::5"),
             tags: Vec::new(),
             expires_at: None,
         }
@@ -2108,8 +2225,8 @@ mod tests {
         PeerView {
             key: String::from("cd").repeat(32),
             name: name.to_owned(),
-            ip: String::from("100.64.0.6"),
-            ip6: None,
+            ip6: String::from("fd88:833a:6602::6"),
+            tun_addr: None,
             tags: Vec::new(),
             online: true,
             paused: false,
@@ -2287,7 +2404,7 @@ mod tests {
             "{:?}",
             find(&result, "token")
         );
-        for name in ["relay", "path", "policy", "services"] {
+        for name in ["relay", "path", "policy", "services", "routes", "router"] {
             let check = find(&result, name);
             assert!(
                 check.hint.contains("above first"),
@@ -2437,12 +2554,54 @@ mod tests {
         )
         .await;
         assert!(!result.ok);
+        // A published port the policy keeps this node away from is expected.
         let services = find(&result, "services");
-        assert_eq!(services.verdict, Verdict::Fail);
-        assert_eq!(services.code.as_deref(), Some("policy_denied"));
+        assert_eq!(services.verdict, Verdict::Ok, "{services:?}");
+        assert!(
+            services.message.contains("1 not allowed by the policy"),
+            "{}",
+            services.message
+        );
+        // Asking for that port by name is a request that should succeed.
         let connect = find(&result, "connect:b:8000");
         assert_eq!(connect.verdict, Verdict::Fail);
         assert_eq!(connect.code.as_deref(), Some("policy_denied"));
+    }
+
+    struct RefusingProber;
+
+    impl Prober for RefusingProber {
+        fn dial(&self, _node: &str, _port: u16, _proto: &str) -> ProberFuture {
+            Box::pin(async {
+                Err(ErrorObject::new(
+                    ErrorCode::PolicyDenied,
+                    "The policy does not allow this connection.",
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_the_policy_refuses_does_not_fail_the_services_check() {
+        let relay = fake_relay().await;
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[(Proto::Tcp, 8000)])],
+                    vec![relay_view(&relay)],
+                ),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &RefusingProber,
+        )
+        .await;
+        let services = find(&result, "services");
+        assert_eq!(services.verdict, Verdict::Ok, "{services:?}");
+        assert!(services.message.contains("not allowed by the policy"));
+        assert!(result.ok, "{result:?}");
     }
 
     #[tokio::test]
@@ -2512,13 +2671,15 @@ mod tests {
     fn tun_view(checks: crate::tun_check::TunChecks) -> crate::daemon::view::TunView {
         crate::daemon::view::TunView {
             device: String::from("latchet0"),
-            overlay: String::from("100.64.0.0/10"),
-            overlay6: None,
+            local_block: String::from("100.127.0.0/16"),
+            dns_address: String::from("100.127.255.53"),
+            ip6_prefix: None,
             hosts_file: String::from("/etc/hosts"),
             mode: String::from("system-stack"),
             dns: String::from("off"),
             dns_listen: None,
             checks,
+            moves: Vec::new(),
         }
     }
 
@@ -2550,35 +2711,123 @@ mod tests {
     }
 
     #[test]
+    fn name_notes_are_errors_or_warnings_by_level() {
+        use crate::tun_check::TunChecks;
+        use crate::tun_names::{Note, NoteLevel};
+        let note = |level, place: &str, todo: &str| Note {
+            place: place.to_owned(),
+            did: String::from("did"),
+            todo: todo.to_owned(),
+            level,
+        };
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status.tun = Some(tun_view(TunChecks {
+            notes: vec![
+                note(NoteLevel::Hint, "hosts, line 2", "Use the full name."),
+                note(NoteLevel::Error, "hosts, line 3", "Delete that line."),
+                note(NoteLevel::Hint, "hosts, line 4", ""),
+            ],
+            ..TunChecks::default()
+        }));
+        let checks = access_checks(&snap);
+        let names: Vec<_> = checks.iter().filter(|c| c.name == "tun-names").collect();
+        assert_eq!(names.len(), 3);
+        assert_eq!(names[0].verdict, Verdict::Warn);
+        assert!(names[0].message.contains("line 2"));
+        assert_eq!(names[1].verdict, Verdict::Fail);
+        assert!(names[1].message.contains("line 3"));
+        assert_eq!(names[1].hint, "Delete that line.");
+        assert_eq!(names[2].verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn the_fallback_check_gives_the_hint_status_shows() {
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status.access = crate::daemon::view::AccessView {
+            mode: String::from("local-proxy"),
+            wanted: String::from("tun"),
+            reason_code: Some(String::from("no_permission")),
+            reason: Some(String::from("this process may not create a TUN device")),
+            local_proxy: Some(String::from("127.0.0.1:7378")),
+            hint: Some(String::from("Start the daemon as root.")),
+            ..Default::default()
+        };
+        let checks = access_checks(&snap);
+        let access = checks
+            .iter()
+            .find(|c| c.name == "tun-access")
+            .expect("tun-access");
+        assert_eq!(access.hint, "Start the daemon as root.");
+        snap.status.access.hint = None;
+        let checks = access_checks(&snap);
+        let access = checks
+            .iter()
+            .find(|c| c.name == "tun-access")
+            .expect("tun-access");
+        assert_eq!(access.hint, crate::sys::tun::FALLBACK_DEVICE_HINT);
+    }
+
+    #[test]
     fn doctor_reports_whether_host_ipv6_is_disabled() {
         use crate::tun_check::TunChecks;
+        let ipv6 = |snap: &DoctorSnapshot, now: Option<bool>| {
+            tun_checks_with(snap, &move |_| now)
+                .into_iter()
+                .find(|c| c.name == "tun-ipv6")
+        };
         let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        let checked = |ipv6_disabled| TunChecks {
+            checked: true,
+            ipv6_disabled,
+            ..TunChecks::default()
+        };
+        snap.status.tun = Some(tun_view(checked(Some(true))));
+        let found = ipv6(&snap, Some(true)).expect("tun-ipv6 check");
+        assert_eq!(found.verdict, Verdict::Warn);
+        assert!(found.message.contains("IPv6 is disabled"));
+        assert!(found.hint.contains("restart"), "{}", found.hint);
+
+        let mut view = tun_view(checked(Some(false)));
+        view.ip6_prefix = Some(String::from("fd00::/48"));
+        snap.status.tun = Some(view);
+        let found = ipv6(&snap, Some(false)).expect("tun-ipv6 check");
+        assert_eq!(found.verdict, Verdict::Ok);
+        assert!(found.message.contains("enabled"));
+    }
+
+    /// IPv6 switched off while the daemon runs, and on again after it started
+    /// without, are both seen at once: the daemon's own last look is stale.
+    #[test]
+    fn the_ipv6_check_follows_the_host_now() {
+        use crate::tun_check::TunChecks;
+        let ipv6 = |snap: &DoctorSnapshot, now: Option<bool>| {
+            tun_checks_with(snap, &move |_| now)
+                .into_iter()
+                .find(|c| c.name == "tun-ipv6")
+                .expect("tun-ipv6 check")
+        };
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        // Started with IPv6 (the daemon last saw it on), then it was switched off.
+        let mut view = tun_view(TunChecks {
+            checked: true,
+            ipv6_disabled: Some(false),
+            ..TunChecks::default()
+        });
+        view.ip6_prefix = Some(String::from("fd00::/48"));
+        snap.status.tun = Some(view);
+        let off = ipv6(&snap, Some(true));
+        assert_eq!(off.verdict, Verdict::Warn);
+        assert!(off.hint.contains("restart"), "{}", off.hint);
+        // Started without IPv6, then it was switched on: no address yet.
         snap.status.tun = Some(tun_view(TunChecks {
             checked: true,
             ipv6_disabled: Some(true),
             ..TunChecks::default()
         }));
-        let checks = tun_checks(&snap);
-        let ipv6 = checks
-            .iter()
-            .find(|c| c.name == "tun-ipv6")
-            .expect("tun-ipv6 check");
-        assert_eq!(ipv6.verdict, Verdict::Warn);
-        assert!(ipv6.message.contains("IPv6 is disabled"));
-        assert!(!ipv6.hint.is_empty());
-
-        snap.status.tun = Some(tun_view(TunChecks {
-            checked: true,
-            ipv6_disabled: Some(false),
-            ..TunChecks::default()
-        }));
-        let checks = tun_checks(&snap);
-        let ipv6 = checks
-            .iter()
-            .find(|c| c.name == "tun-ipv6")
-            .expect("tun-ipv6 check");
-        assert_eq!(ipv6.verdict, Verdict::Ok);
-        assert!(ipv6.message.contains("enabled"));
+        let on = ipv6(&snap, Some(false));
+        assert_eq!(on.verdict, Verdict::Warn);
+        assert!(on.message.contains("no IPv6 address"), "{}", on.message);
+        assert!(on.hint.contains("Restart"), "{}", on.hint);
     }
 
     #[test]
@@ -2635,6 +2884,63 @@ mod tests {
         assert!(dns.message.contains("systemd-resolved"));
     }
 
+    /// A connection that left the network's domain to another program's rule
+    /// is not reported as connected.
+    #[test]
+    fn an_answerer_left_out_by_another_rule_is_not_called_connected() {
+        use crate::tun_check::TunChecks;
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        let mut view = tun_view(TunChecks {
+            dns_unused: Some(String::from(
+                "NRPT rule .latchet.internal (local) keeps the network's domain; the hosts file names the peers",
+            )),
+            ..TunChecks::default()
+        });
+        view.dns = String::from("hosts");
+        snap.status.tun = Some(view);
+        let checks = dns_checks(&snap);
+        let dns = checks
+            .iter()
+            .find(|c| c.name == "tun-dns")
+            .expect("dns check");
+        assert_eq!(dns.verdict, Verdict::Warn);
+        assert!(
+            dns.message.contains("not connected to the system resolver"),
+            "{}",
+            dns.message
+        );
+        assert!(dns.message.contains("NRPT rule"), "{}", dns.message);
+        assert!(dns.message.contains("hosts file"), "{}", dns.message);
+    }
+
+    /// Connected to systemd-resolved while the C library reads the uplink
+    /// servers: doctor says which programs get the names and how to fix it.
+    #[test]
+    fn an_answerer_the_c_library_does_not_reach_is_explained() {
+        use crate::tun_check::TunChecks;
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        let mut view = tun_view(TunChecks {
+            libc_skips_resolver: true,
+            ..TunChecks::default()
+        });
+        view.dns = String::from("hosts");
+        snap.status.tun = Some(view);
+        let checks = dns_checks(&snap);
+        let dns = checks
+            .iter()
+            .find(|c| c.name == "tun-dns")
+            .expect("dns check");
+        assert_eq!(dns.verdict, Verdict::Warn);
+        assert!(dns.message.contains("resolvectl"), "{}", dns.message);
+        assert!(dns.message.contains("hosts file"), "{}", dns.message);
+        assert!(dns.hint.contains("stub-resolv.conf"), "{}", dns.hint);
+        assert!(
+            !dns.message.contains("no per-domain resolver"),
+            "{}",
+            dns.message
+        );
+    }
+
     #[test]
     fn skipped_routes_warn_and_live_conflicts_fail() {
         use crate::tun_check::TunChecks;
@@ -2667,7 +2973,9 @@ mod tests {
         });
         let warn = tun_checks(&snap);
         assert_eq!(warn[0].verdict, Verdict::Warn);
-        assert!(warn[0].message.contains("would be refused"));
+        assert!(warn[0]
+            .message
+            .contains("would fall back to the local proxy"));
 
         snap.tun_check = Some(TunChecks {
             checked: true,
@@ -2698,7 +3006,7 @@ mod tests {
                 "Run: sudo sysctl -w net.ipv4.ping_group_range=\"0 2147483647\"",
             )),
         });
-        let checks = route_checks(&snap);
+        let checks = route_checks(&snap, true);
         let icmp = checks
             .iter()
             .find(|c| c.name == "router-icmp")
@@ -2712,7 +3020,7 @@ mod tests {
             reason: None,
             fix_hint: None,
         });
-        let checks = route_checks(&snap);
+        let checks = route_checks(&snap, true);
         let icmp = checks
             .iter()
             .find(|c| c.name == "router-icmp")
@@ -2740,8 +3048,8 @@ mod tests {
             vec![PeerView {
                 key: secret_hex.to_owned(),
                 name: String::from("alice-laptop"),
-                ip: String::from("100.64.0.2"),
-                ip6: Some(String::from("fd88:833a:6602::2")),
+                ip6: String::from("fd88:833a:6602::2"),
+                tun_addr: None,
                 tags: vec![String::from("dev")],
                 online: true,
                 paused: false,
@@ -2763,6 +3071,7 @@ mod tests {
             mode: String::from("daemon"),
             temporary_node: false,
             notice: None,
+            access: None,
             checks: vec![
                 Check {
                     name: String::from("token"),
@@ -2790,6 +3099,7 @@ mod tests {
                 result: String::from("allowed"),
                 ingress: None,
                 source: None,
+                message: None,
             },
             EventView {
                 seq: 2,
@@ -2802,6 +3112,7 @@ mod tests {
                 result: String::from("denied"),
                 ingress: None,
                 source: Some(String::from("198.51.100.77:54321")),
+                message: None,
             },
         ];
 
@@ -2836,7 +3147,7 @@ mod tests {
         assert_eq!(parsed.platform.os, std::env::consts::OS);
         assert_eq!(parsed.platform.arch, std::env::consts::ARCH);
         assert_eq!(parsed.paths.len(), 1);
-        assert_eq!(parsed.paths[0].ip, "100.64.0.2");
+        assert_eq!(parsed.paths[0].ip6, "fd88:833a:6602::2");
         assert_eq!(parsed.paths[0].path.as_deref(), Some("relay:r1"));
         assert!(parsed
             .recent_errors
@@ -2861,8 +3172,8 @@ mod tests {
             peers.push(PeerView {
                 key: format!("{i:064x}"),
                 name: format!("peer-{i}"),
-                ip: format!("100.64.{}.{}", (i / 250) + 1, (i % 250) + 1),
-                ip6: None,
+                ip6: format!("fd88:833a:6602::{:x}", i + 1),
+                tun_addr: None,
                 tags: Vec::new(),
                 online: true,
                 paused: false,
@@ -2881,6 +3192,7 @@ mod tests {
             mode: String::from("daemon"),
             temporary_node: false,
             notice: None,
+            access: None,
             checks: vec![Check::fail("control", ErrorCode::ControlUnavailable, huge)],
         };
         let diag = DiagnosticReport::from_doctor(&report, &snap, &[]);
@@ -2927,6 +3239,7 @@ mod tests {
             mode: String::from("daemon"),
             temporary_node: false,
             notice: None,
+            access: None,
             checks: Vec::new(),
         };
         let daemon_diag = DiagnosticReport::from_doctor(&daemon_report, &snap, &[]);
@@ -2939,6 +3252,7 @@ mod tests {
             mode: String::from("standalone"),
             temporary_node: false,
             notice: None,
+            access: None,
             checks: Vec::new(),
         }
         .with_standalone_context(true);

@@ -8,14 +8,14 @@
 //!
 //! The daemon creates a bridge only with --tun. Creating and configuring a TUN
 //! device, changing the routing table and writing the hosts file need root
-//! (CAP_NET_ADMIN on Linux), and nothing in this module runs before
-//! `TunBridge::start` is called, so a daemon started without --tun never
-//! touches any of it.
+//! (CAP_NET_ADMIN on Linux, Administrator on Windows), and nothing in this
+//! module runs before `TunBridge::start` is called, so a daemon started without
+//! --tun never touches any of it.
 //!
-//! The overlay subnet is not part of the network map, because it is a server
-//! setting rather than protocol state, and a network may use any private range.
-//! So the device gets its address as a host address (`/32`) and every peer gets
-//! one host route, kept in step with the network map: nothing else in the range
+//! Every IPv4 address TUN mode hands out is local to this machine and lies in
+//! one local address block, chosen so that nothing else on the host uses it.
+//! The device gets the block's adapter address as a host address (`/32`) and
+//! the whole block is routed into it in one route; nothing outside the block
 //! (another overlay tool, a carrier-grade NAT uplink, the rest of the LAN) is
 //! taken over.
 
@@ -30,31 +30,77 @@ use std::sync::{Arc, Mutex};
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
-use latchet_proto::naming::DNS_OVERLAY_ADDR;
-use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::RouteOut;
-use latchet_tun::dns::{Domains, Records};
+use latchet_tun::dns::{Domains, Responder};
 use latchet_tun::mapping::{
     relay_representative_ipv6, route_for_hostname, MappingTable, HOST_MAPPING_IPV6_NET,
-    HOST_MAPPING_IPV6_PREFIX, MAPPED_RANGES_CIDR,
+    HOST_MAPPING_IPV6_PREFIX,
 };
-use latchet_tun::{Config as StackConfig, Event, IpPacketIo, Stack, StackUpdate, TcpFlow, UdpFlow};
+use latchet_tun::{
+    Config as StackConfig, Event, IpPacketIo, LocalBlock, Stack, StackUpdate, TcpFlow, UdpFlow,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::sys::tun::{TunConfig, TunDevice};
+use crate::tun_names::{lock_files, NameFiles};
 
-/// Marks the beginning of the block of host names this module manages.
+/// Marks the beginning of the block of host names a version without instance
+/// tags wrote; it is still recognised so that such a block is cleaned up.
 pub const HOSTS_BEGIN: &str = "# latchet: managed host names below, do not edit";
-/// Marks the end of the managed block.
+/// Marks the end of that block.
 pub const HOSTS_END: &str = "# latchet: end of managed host names";
-/// Marks the beginning of the block of resolver configuration this module manages.
+/// Marks the beginning of the resolver block a version without instance tags
+/// wrote.
 pub const RESOLV_BEGIN: &str = "# latchet: managed resolver block below, do not edit";
-/// Marks the end of the resolver block.
+/// Marks the end of that block.
 pub const RESOLV_END: &str = "# latchet: end of managed resolver block";
+/// The tag that tells two daemons on one machine apart in the files they both
+/// edit: the first eight hex digits of the SHA-256 of the state directory.
+///
+/// A node without a state directory has nothing to tell it from another such
+/// node, and gets a fixed tag.
+pub fn instance_tag(location: &latchet_core::state::StateLocation) -> String {
+    use latchet_core::state::StateLocation;
+    let StateLocation::Directory(path) = location else {
+        return String::from("00000000");
+    };
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_encoded_bytes());
+    digest.as_ref()[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A marker line of this program for the given instance. An empty instance
+/// gives the line of a version that had no tags.
+pub(crate) fn mark(instance: &str, rest: &str) -> String {
+    if instance.is_empty() {
+        format!("# latchet: {rest}")
+    } else {
+        format!("# latchet[{instance}]: {rest}")
+    }
+}
+
+/// The begin and end lines of the blocks of one instance and of the untagged
+/// kind, which every instance may clean up.
+fn block_marks(instance: &str, begin: &str, end: &str) -> Vec<(String, String)> {
+    let mut marks = vec![(mark(instance, begin), mark(instance, end))];
+    if !instance.is_empty() {
+        marks.push((mark("", begin), mark("", end)));
+    }
+    marks
+}
+
+const HOSTS_BEGIN_TEXT: &str = "managed host names below, do not edit";
+const HOSTS_END_TEXT: &str = "end of managed host names";
+const RESOLV_BEGIN_TEXT: &str = "managed resolver block below, do not edit";
+const RESOLV_END_TEXT: &str = "end of managed resolver block";
+
 /// Capacity of the channel that hands new flows from the stack to the bridge.
 const EVENT_QUEUE: usize = 32;
 /// Capacity of the pipes between one UDP flow and one network association.
@@ -71,9 +117,7 @@ fn permission_failure(action: &str, error: &io::Error) -> ErrorObject {
         ErrorCode::PermissionDenied,
         format!("Starting TUN mode needs permission to {action}: {error}."),
     )
-    .with_hint(
-        "Run the command as root, or start the daemon without --tun to use the library API instead.",
-    )
+    .with_hint(crate::sys::tun::PERMISSION_HINT)
 }
 
 fn stack_failure(error: latchet_tun::ConfigError) -> ErrorObject {
@@ -228,6 +272,20 @@ pub trait CommandRunner: Send + Sync {
             "this command runner cannot write to standard input",
         ))
     }
+    /// Like [`run_with_input`](Self::run_with_input), with the environment of
+    /// the child set to `env` on top of a copy of this process's.
+    fn run_with_input_env(
+        &self,
+        program: &str,
+        args: &[String],
+        input: &str,
+        env: &[(&str, String)],
+    ) -> io::Result<CommandOutput> {
+        let _ = (program, args, input, env);
+        Err(io::Error::other(
+            "this command runner cannot set the environment of a command",
+        ))
+    }
 }
 
 /// Runs commands through the operating system.
@@ -236,7 +294,10 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
-        let output = std::process::Command::new(program).args(args).output()?;
+        let output = crate::sys::tool::command(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()?;
         Ok(CommandOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -250,9 +311,23 @@ impl CommandRunner for SystemRunner {
         args: &[String],
         input: &str,
     ) -> io::Result<CommandOutput> {
+        self.run_with_input_env(program, args, input, &[])
+    }
+
+    fn run_with_input_env(
+        &self,
+        program: &str,
+        args: &[String],
+        input: &str,
+        env: &[(&str, String)],
+    ) -> io::Result<CommandOutput> {
         use std::io::Write as _;
-        let mut child = std::process::Command::new(program)
+        let mut child = crate::sys::tool::command(program)
             .args(args)
+            // Output is read by text, so it must not be translated; the
+            // caller's own variables come after and win.
+            .env("LC_ALL", "C")
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -277,12 +352,166 @@ impl CommandRunner for SystemRunner {
 /// route the host already had for the same destination keeps priority.
 pub const ROUTE_METRIC: u32 = 1024;
 
+/// The priority of the `ip rule` that sends a local address block to the main
+/// table (Linux).
+///
+/// Tailscale keeps its own table behind rules at 5210 to 5270 and, with an
+/// exit node, puts a default route in it; a block route in the main table
+/// would never be consulted. 5200 is the highest priority below those that no
+/// common tool uses (WireGuard's quick scripts, NetworkManager and
+/// systemd-networkd stay at 32000 and above, IPsec at 220), so the rule only
+/// moves our block ahead of Tailscale and nothing else.
+pub const BYPASS_RULE_PRIORITY: u32 = 5200;
+
+fn rule_command_for(cidr: &str, add: bool) -> (String, Vec<String>) {
+    let mut args = Vec::with_capacity(8);
+    if cidr.contains(':') {
+        args.push(String::from("-6"));
+    }
+    args.extend(
+        ["rule", if add { "add" } else { "del" }, "to"]
+            .iter()
+            .map(|word| word.to_string()),
+    );
+    args.push(cidr.to_owned());
+    args.push(String::from("lookup"));
+    args.push(String::from("main"));
+    args.push(String::from("pref"));
+    args.push(BYPASS_RULE_PRIORITY.to_string());
+    (String::from("ip"), args)
+}
+
+/// The file in the state directory that lists the destinations of the bypass
+/// rules this node wrote. The kernel rule cannot carry a mark of its own, so a
+/// killed run is recognised by this list: it is written before the rule, and
+/// only what it names is ever removed at the next start.
+pub const RULE_RECORD_FILE: &str = "bypass-rules";
+
+static RULE_RECORD_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_rule_record(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn write_rule_record(path: &Path, entries: &[String]) -> io::Result<()> {
+    if entries.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    let mut text = entries.join("\n");
+    text.push('\n');
+    std::fs::write(path, text)
+}
+
+fn change_rule_record(path: &Path, cidr: &str, add: bool) -> io::Result<()> {
+    let _guard = RULE_RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = read_rule_record(path);
+    let present = entries.iter().any(|entry| entry == cidr);
+    if add == present {
+        return Ok(());
+    }
+    if add {
+        entries.push(cidr.to_owned());
+    } else {
+        entries.retain(|entry| entry != cidr);
+    }
+    write_rule_record(path, &entries)
+}
+
+/// Removes the bypass rules a killed run of this node left, whatever the
+/// block of this run is, and nothing else: only the destinations the state
+/// directory's record names, one rule each, at the one priority this program
+/// uses.
+///
+/// A destination that the main routing table still has a route for is in use
+/// by a device that is up (another node on this host that took the block after
+/// the killed run), so its rule is not deleted; only the record is dropped. A
+/// record is also kept when the answer is unclear: a rule that cannot be
+/// removed for lack of permission or any other reason except "no such rule"
+/// stays on the list for a start that can.
+pub fn remove_recorded_rules(state_dir: &Path, runner: &dyn CommandRunner) {
+    remove_recorded_rules_with(crate::sys::tun::ROUTE_TOOL, state_dir, runner);
+}
+
+/// What the main table says about a destination.
+enum RouteHeld {
+    Yes,
+    No,
+    Unknown,
+}
+
+fn route_held(cidr: &str, runner: &dyn CommandRunner) -> RouteHeld {
+    let mut args = Vec::with_capacity(5);
+    if cidr.contains(':') {
+        args.push(String::from("-6"));
+    }
+    args.extend(["route", "show", "exact"].map(String::from));
+    args.push(cidr.to_owned());
+    match runner.run("ip", &args) {
+        Ok(output) if output.success && output.stdout.trim().is_empty() => RouteHeld::No,
+        Ok(output) if output.success => RouteHeld::Yes,
+        _ => RouteHeld::Unknown,
+    }
+}
+
+fn remove_recorded_rules_with(tool: RouteTool, state_dir: &Path, runner: &dyn CommandRunner) {
+    let path = state_dir.join(RULE_RECORD_FILE);
+    let _guard = RULE_RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = read_rule_record(&path);
+    if entries.is_empty() {
+        return;
+    }
+    let mut kept = Vec::new();
+    if tool == RouteTool::Ip {
+        for cidr in entries {
+            match route_held(&cidr, runner) {
+                RouteHeld::Yes => {
+                    info!(destination = %cidr, "a route holds the destination, so its routing rule is left alone");
+                    continue;
+                }
+                RouteHeld::Unknown => {
+                    kept.push(cidr);
+                    continue;
+                }
+                RouteHeld::No => {}
+            }
+            let (program, args) = rule_command_for(&cidr, false);
+            match runner.run(&program, &args) {
+                Ok(output) if output.success => {
+                    info!(destination = %cidr, "removed the routing rule an earlier run left behind");
+                }
+                // The tool runs with LC_ALL=C, so this is the kernel's own
+                // text for "there is no such rule".
+                Ok(output) if output.stderr.contains("No such file or directory") => {}
+                _ => kept.push(cidr),
+            }
+        }
+    }
+    if let Err(error) = write_rule_record(&path, &kept) {
+        warn!(%error, "the list of routing rules could not be updated");
+    }
+}
+
 /// One route installed while the bridge runs (IPv4 or IPv6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutePlan {
     network: IpAddr,
     prefix_len: u8,
     device: String,
+    /// Also keep the route ahead of other tools' routing tables (see
+    /// [BYPASS_RULE_PRIORITY]); only the `ip` tool has such rules.
+    bypass_rule: bool,
+    /// The state-directory file that lists the bypass rules this node wrote,
+    /// so a start after a killed run can remove them; see [remove_recorded_rules].
+    rule_record: Option<PathBuf>,
 }
 
 impl RoutePlan {
@@ -296,7 +525,7 @@ impl RoutePlan {
         if prefix_len > 32 {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
-                "The overlay prefix length must be 32 or shorter.",
+                "The prefix length must be 32 or shorter.",
             ));
         }
         if device.is_empty() {
@@ -314,6 +543,8 @@ impl RoutePlan {
             network: IpAddr::V4(Ipv4Addr::from(u32::from(overlay) & mask)),
             prefix_len,
             device,
+            bypass_rule: false,
+            rule_record: None,
         })
     }
 
@@ -327,7 +558,7 @@ impl RoutePlan {
         if prefix_len > 128 {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
-                "The IPv6 overlay prefix length must be 128 or shorter.",
+                "The IPv6 prefix length must be 128 or shorter.",
             ));
         }
         if device.is_empty() {
@@ -345,31 +576,48 @@ impl RoutePlan {
             network: IpAddr::V6(Ipv6Addr::from(u128::from(overlay) & mask)),
             prefix_len,
             device,
+            bypass_rule: false,
+            rule_record: None,
         })
     }
 
-    /// The route for the hop addresses that stand for relays in traceroute
-    /// replies.
-    ///
-    /// Replies come from these addresses, so the host needs a route back to
-    /// them or its reverse-path filter drops the replies. It is the only part of
-    /// the shared `100.64.0.0/10` range Latchet routes by itself: the addresses
-    /// of the peers are reached through the route the kernel adds for the
-    /// device address, and routing the whole range would capture the traffic of
-    /// everything else that lives there (carrier-grade NAT uplinks, other
-    /// overlay tools).
-    pub fn relay_hops(device: impl Into<String>) -> Result<Self, ErrorObject> {
-        let range =
-            latchet_proto::ip::Ipv4Cidr::parse(latchet_proto::naming::RELAY_ROUTE_IPV4_CIDR)
-                .map_err(|error| {
-                    io_failure(format!("The relay hop address range is invalid: {error}."))
-                })?;
-        Self::new(range.network(), range.prefix(), device)
+    /// The route that sends a whole local address block into the device.
+    pub fn block(block: LocalBlock, device: impl Into<String>) -> Result<Self, ErrorObject> {
+        Ok(Self::new(block.network(), block.cidr().prefix(), device)?.with_bypass_rule())
+    }
+
+    /// Makes the route win against routing tables other tools put in front of
+    /// the main one, such as Tailscale's exit-node table.
+    pub fn with_bypass_rule(mut self) -> Self {
+        self.bypass_rule = true;
+        self
+    }
+
+    /// Records the bypass rule in the state directory before it is written,
+    /// and forgets it once removed. Without a state directory nothing is kept.
+    pub fn with_rule_record(mut self, state_dir: Option<&Path>) -> Self {
+        self.rule_record = state_dir.map(|dir| dir.join(RULE_RECORD_FILE));
+        self
+    }
+
+    /// The `ip rule` command that adds or removes the bypass rule, if this
+    /// route has one with `tool`. It matches on priority and destination only,
+    /// so it removes nothing but the rule this route added.
+    pub fn rule_command(&self, tool: RouteTool, add: bool) -> Option<(String, Vec<String>)> {
+        if !self.bypass_rule || tool != RouteTool::Ip {
+            return None;
+        }
+        Some(rule_command_for(&self.cidr(), add))
     }
 
     /// The overlay network in CIDR form.
     pub fn cidr(&self) -> String {
         format!("{}/{}", self.network, self.prefix_len)
+    }
+
+    /// True for an IPv6 route.
+    pub fn is_v6(&self) -> bool {
+        self.network.is_ipv6()
     }
 
     /// The command that installs the route with this host's route tool.
@@ -387,6 +635,8 @@ impl RoutePlan {
     /// `ip` replaces the route and carries [ROUTE_METRIC]. The BSD tool has no
     /// metric and no replace: a single address becomes a host route and
     /// anything wider a network route, both bound to the device by name.
+    /// `netsh` adds the route for the running system only, so a route never
+    /// outlives a restart, and carries [ROUTE_METRIC] like `ip`.
     pub fn command_for(&self, tool: RouteTool, add: bool) -> (String, Vec<String>) {
         match tool {
             RouteTool::Ip => {
@@ -428,6 +678,25 @@ impl RoutePlan {
                 args.push(self.device.clone());
                 (String::from("route"), args)
             }
+            RouteTool::Netsh => {
+                let mut args = vec![
+                    String::from("interface"),
+                    String::from(if self.network.is_ipv6() {
+                        "ipv6"
+                    } else {
+                        "ipv4"
+                    }),
+                    String::from(if add { "add" } else { "delete" }),
+                    String::from("route"),
+                    format!("prefix={}", self.cidr()),
+                    format!("interface={}", self.device),
+                ];
+                if add {
+                    args.push(format!("metric={ROUTE_METRIC}"));
+                }
+                args.push(String::from("store=active"));
+                (crate::sys::tun::netsh(), args)
+            }
         }
     }
 
@@ -442,13 +711,99 @@ impl RoutePlan {
     }
 
     fn add_with(&self, tool: RouteTool, runner: &dyn CommandRunner) -> io::Result<()> {
+        // Rules a crashed run left behind are removed first, or the new one
+        // would stack on top of them.
+        self.delete_rules(tool, runner);
+        if let (Some(path), true) = (&self.rule_record, self.rule_command(tool, true).is_some()) {
+            // Noted before the rule exists: a kill between the two steps then
+            // leaves a note without a rule, never a rule without a note.
+            if let Err(error) = change_rule_record(path, &self.cidr(), true) {
+                warn!(%error, "the routing rule could not be noted in the state directory");
+            }
+        }
+        let rule_error = match self.rule_command(tool, true) {
+            Some((program, args)) => run_checked(runner, &program, &args).err(),
+            None => None,
+        };
         let (program, args) = self.command_for(tool, true);
-        run_checked(runner, &program, &args)
+        if let Err(error) = run_checked(runner, &program, &args) {
+            self.undo_rule(tool, runner, rule_error.is_none());
+            return Err(error);
+        }
+        if let Some(error) = rule_error {
+            // Without the rule the route still works on a host that has no
+            // competing table, so only a shadowed route is a failure: traffic
+            // meant for the private network would leave in clear.
+            if !self.is_selected(runner) {
+                let (program, args) = self.command_for(tool, false);
+                let _ = run_checked(runner, &program, &args);
+                self.undo_rule(tool, runner, false);
+                // AddrInUse marks a destination another table holds, so the
+                // caller can try another block instead of giving up.
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!(
+                    "another routing table shadows {} and the rule that keeps it first could not be added: {error}",
+                    self.cidr()
+                )));
+            }
+            warn!(route = %self.cidr(), %error, "the rule that keeps the route first could not be added");
+        }
+        Ok(())
+    }
+
+    /// Takes back what a failed `add_with` did to the rule: the note in the
+    /// state directory always, the rule itself only when this call added it
+    /// (`added`), since deleting one this call did not add could take another
+    /// node's.
+    fn undo_rule(&self, tool: RouteTool, runner: &dyn CommandRunner, added: bool) {
+        let Some((program, args)) = self.rule_command(tool, false) else {
+            return;
+        };
+        if added {
+            let _ = runner.run(&program, &args);
+        }
+        if let Some(path) = &self.rule_record {
+            let _ = change_rule_record(path, &self.cidr(), false);
+        }
+    }
+
+    /// Whether the kernel picks this route's device for its own network (Linux).
+    fn is_selected(&self, runner: &dyn CommandRunner) -> bool {
+        let mut args = Vec::with_capacity(4);
+        if self.network.is_ipv6() {
+            args.push(String::from("-6"));
+        }
+        args.extend(["route", "get"].map(String::from));
+        args.push(self.network.to_string());
+        match runner.run("ip", &args) {
+            Ok(output) if output.success => {
+                let mut words = output.stdout.split_whitespace();
+                words.any(|word| word == "dev") && words.next() == Some(self.device.as_str())
+            }
+            _ => false,
+        }
     }
 
     fn remove_with(&self, tool: RouteTool, runner: &dyn CommandRunner) -> io::Result<()> {
+        self.delete_rules(tool, runner);
+        if let (Some(path), true) = (&self.rule_record, self.rule_command(tool, true).is_some()) {
+            let _ = change_rule_record(path, &self.cidr(), false);
+        }
         let (program, args) = self.command_for(tool, false);
         run_checked(runner, &program, &args)
+    }
+
+    /// Deletes every copy of the bypass rule; `ip rule del` removes one per call
+    /// and fails once none is left.
+    fn delete_rules(&self, tool: RouteTool, runner: &dyn CommandRunner) {
+        let Some((program, args)) = self.rule_command(tool, false) else {
+            return;
+        };
+        for _ in 0..8 {
+            match runner.run(&program, &args) {
+                Ok(output) if output.success => {}
+                _ => break,
+            }
+        }
     }
 }
 
@@ -459,6 +814,8 @@ pub enum RouteTool {
     Ip,
     /// The BSD `route` and `ifconfig` (macOS).
     Bsd,
+    /// `netsh` (Windows).
+    Netsh,
 }
 
 /// Makes the installed routes equal to `desired`: removes the ones no longer
@@ -515,6 +872,57 @@ pub fn configure_ipv6_address(
     run_checked(runner, &program, &args)
 }
 
+/// The prefix length the IPv6 overlay address is added with.
+pub const OVERLAY_V6_PREFIX: u8 = 48;
+
+/// Takes the IPv6 overlay address off the device again; with it goes the
+/// connected route of its prefix. A failure is logged, not returned: the
+/// address is removed with the device at the latest.
+pub fn remove_ipv6_address(
+    runner: &dyn CommandRunner,
+    device: &str,
+    address: Ipv6Addr,
+    prefix_len: u8,
+) {
+    let (program, args) = match crate::sys::tun::ROUTE_TOOL {
+        RouteTool::Ip => (
+            String::from("ip"),
+            vec![
+                String::from("-6"),
+                String::from("addr"),
+                String::from("del"),
+                format!("{address}/{prefix_len}"),
+                String::from("dev"),
+                device.to_owned(),
+            ],
+        ),
+        RouteTool::Bsd => (
+            String::from("ifconfig"),
+            vec![
+                device.to_owned(),
+                String::from("inet6"),
+                format!("{address}/{prefix_len}"),
+                String::from("-alias"),
+            ],
+        ),
+        RouteTool::Netsh => (
+            crate::sys::tun::netsh(),
+            vec![
+                String::from("interface"),
+                String::from("ipv6"),
+                String::from("delete"),
+                String::from("address"),
+                format!("interface={device}"),
+                format!("address={address}"),
+                String::from("store=active"),
+            ],
+        ),
+    };
+    if let Err(error) = run_checked(runner, &program, &args) {
+        warn!(%error, "the IPv6 overlay address could not be removed from the TUN device");
+    }
+}
+
 /// The command that adds the IPv6 overlay address with `tool`.
 pub fn ipv6_address_command(
     tool: RouteTool,
@@ -544,6 +952,18 @@ pub fn ipv6_address_command(
                 String::from("alias"),
             ],
         ),
+        RouteTool::Netsh => (
+            crate::sys::tun::netsh(),
+            vec![
+                String::from("interface"),
+                String::from("ipv6"),
+                String::from("add"),
+                String::from("address"),
+                format!("interface={device}"),
+                format!("address={address}/{prefix_len}"),
+                String::from("store=active"),
+            ],
+        ),
     }
 }
 
@@ -565,6 +985,21 @@ fn run_checked(runner: &dyn CommandRunner, program: &str, args: &[String]) -> io
         output.stderr.trim()
     )))
 }
+/// Most claims [HostsBlock::claims] reports.
+pub const MAX_CLAIMS: usize = 64;
+
+/// A hosts line of another program that gives one of our names to a
+/// different address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostsClaim {
+    /// The line number in the file, counted from 1.
+    pub line: usize,
+    /// The name, in lower case.
+    pub name: String,
+    /// The address the line gives it.
+    pub address: IpAddr,
+}
+
 /// The managed block of overlay host names in a hosts file.
 ///
 /// The block is the only part of the file this type touches: every unrelated
@@ -573,12 +1008,24 @@ fn run_checked(runner: &dyn CommandRunner, program: &str, args: &[String]) -> io
 /// another one on top.
 pub struct HostsBlock {
     path: PathBuf,
+    /// Which daemon's block this is; see [instance_tag].
+    instance: String,
 }
 
 impl HostsBlock {
     /// Addresses one hosts file.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            instance: String::new(),
+        }
+    }
+
+    /// Makes the block belong to one daemon: another daemon's block in the
+    /// same file is neither rewritten nor removed.
+    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
+        self.instance = instance.into();
+        self
     }
 
     /// The file this block lives in.
@@ -592,16 +1039,103 @@ impl HostsBlock {
     /// name are skipped: a name that is written into the hosts file must not be
     /// able to add lines of its own.
     pub fn write(&self, entries: &[(IpAddr, String)]) -> io::Result<bool> {
+        let _lock = lock_directory_of(&self.path);
         let current = self.read()?;
-        let next = render(&current, Some(&block(entries)));
+        let next = render(
+            &current,
+            Some(&block(&self.instance, entries)),
+            &self.instance,
+        );
         self.rewrite(&current, &next)
     }
 
     /// Removes the managed block and reports whether the file changed.
     pub fn remove(&self) -> io::Result<bool> {
+        let _lock = lock_directory_of(&self.path);
         let current = self.read()?;
-        let next = render(&current, None);
+        let next = render(&current, None, &self.instance);
         self.rewrite(&current, &next)
+    }
+
+    /// The lines outside the block that give a name of `entries` to another
+    /// address, with their line numbers.
+    ///
+    /// The hosts file answers with the first line that has a name, and the
+    /// block is the last thing in it, so such a line wins over ours. It is
+    /// never changed; this only lets the user be told where it is. At most
+    /// [MAX_CLAIMS] are returned.
+    pub fn claims(&self, entries: &[(IpAddr, String)]) -> io::Result<Vec<HostsClaim>> {
+        let mut ours: std::collections::HashMap<&str, Vec<IpAddr>> =
+            std::collections::HashMap::new();
+        for (address, name) in entries {
+            ours.entry(name.as_str()).or_default().push(*address);
+        }
+        let mut found = Vec::new();
+        let marks = block_marks(&self.instance, HOSTS_BEGIN_TEXT, HOSTS_END_TEXT);
+        let mut inside: Option<&str> = None;
+        let text = self.read()?;
+        let others = other_instance_lines(&text, &self.instance);
+        for (index, line) in text.lines().enumerate() {
+            if others.contains(&index) {
+                continue;
+            }
+            let trimmed = line.trim();
+            if let Some(end) = inside {
+                if trimmed == end {
+                    inside = None;
+                }
+                continue;
+            }
+            if let Some((_, end)) = marks.iter().find(|(begin, _)| trimmed == begin) {
+                inside = Some(end);
+                continue;
+            }
+            let text = trimmed.split('#').next().unwrap_or("");
+            let mut fields = text.split_whitespace();
+            let Some(address) = fields.next().and_then(|field| field.parse::<IpAddr>().ok()) else {
+                continue;
+            };
+            for name in fields {
+                let name = name.to_ascii_lowercase();
+                if ours
+                    .get(name.as_str())
+                    .is_some_and(|addresses| !addresses.contains(&address))
+                    && found.len() < MAX_CLAIMS
+                {
+                    found.push(HostsClaim {
+                        line: index + 1,
+                        name,
+                        address,
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether the managed block of another daemon on this machine names one
+    /// of `entries`: both daemons are in the same network, and the hosts file
+    /// answers with whichever block comes first.
+    pub fn shares_names_with_other_instance(&self, entries: &[(IpAddr, String)]) -> bool {
+        let Ok(text) = self.read() else {
+            return false;
+        };
+        let others = other_instance_lines(&text, &self.instance);
+        text.lines()
+            .enumerate()
+            .filter(|(index, _)| others.contains(index))
+            .any(|(_, line)| {
+                line.split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .skip(1)
+                    .any(|name| {
+                        entries
+                            .iter()
+                            .any(|(_, ours)| ours.eq_ignore_ascii_case(name))
+                    })
+            })
     }
 
     fn read(&self) -> io::Result<String> {
@@ -621,7 +1155,18 @@ impl HostsBlock {
             .as_ref()
             .is_some_and(|metadata| metadata.file_type().is_symlink())
         {
-            // A symlinked hosts file must keep being a symlink.
+            // A symlinked hosts file must keep being a symlink. A link to
+            // nothing is not followed: writing would create a file wherever
+            // it points.
+            if std::fs::metadata(&self.path).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{} is a link to a file that does not exist",
+                        self.path.display()
+                    ),
+                ));
+            }
             std::fs::write(&self.path, next)?;
             return Ok(true);
         }
@@ -635,20 +1180,26 @@ impl HostsBlock {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("hosts");
-        let temporary = parent.join(format!(".{name}.latchet.tmp"));
+        let temporary = parent.join(temporary_name(name, &self.instance));
         let _ = std::fs::remove_file(&temporary);
-        let prepared = std::fs::write(&temporary, next).and_then(|()| {
+        let prepared = crate::sys::tun::create_world_readable(&temporary).and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(next.as_bytes())?;
             if let Some(metadata) = metadata.as_ref() {
-                // A hosts file is world readable; the replacement must keep
-                // whatever permissions this machine gave it.
-                std::fs::set_permissions(&temporary, metadata.permissions())?;
+                // The replacement keeps whatever permissions this machine
+                // gave its hosts file; a new one stays world readable.
+                file.set_permissions(metadata.permissions())?;
             }
             Ok(())
         });
-        if prepared.is_ok() && std::fs::rename(&temporary, &self.path).is_ok() {
+        let renamed = prepared.and_then(|()| std::fs::rename(&temporary, &self.path));
+        let Err(error) = renamed else {
             return Ok(true);
-        }
+        };
         let _ = std::fs::remove_file(&temporary);
+        if metadata.is_none() {
+            return Err(error);
+        }
         // A hosts file that is a mount point (a container, for example) cannot
         // be replaced by a rename, so the block is rewritten in place as a
         // fallback.
@@ -657,8 +1208,43 @@ impl HostsBlock {
     }
 }
 
-fn render(current: &str, block: Option<&str>) -> String {
-    let mut next = strip_managed(current);
+/// The indexes of the lines inside the managed host name blocks of daemons
+/// other than `instance`, found by their `# latchet[<tag>]:` markers. A block
+/// without an end line runs up to the next marker line, like [strip_blocks].
+fn other_instance_lines(text: &str, instance: &str) -> std::collections::HashSet<usize> {
+    let begin_suffix = format!("]: {HOSTS_BEGIN_TEXT}");
+    let mut found = std::collections::HashSet::new();
+    let mut inside: Option<String> = None;
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(end) = &inside {
+            if trimmed == end {
+                found.insert(index);
+                inside = None;
+                continue;
+            }
+            if !trimmed.starts_with("# latchet") {
+                found.insert(index);
+                continue;
+            }
+            inside = None;
+        }
+        let Some(tag) = trimmed
+            .strip_prefix("# latchet[")
+            .and_then(|rest| rest.strip_suffix(begin_suffix.as_str()))
+        else {
+            continue;
+        };
+        if tag != instance && !tag.is_empty() {
+            inside = Some(mark(tag, HOSTS_END_TEXT));
+            found.insert(index);
+        }
+    }
+    found
+}
+
+fn render(current: &str, block: Option<&str>, instance: &str) -> String {
+    let mut next = strip_managed(current, instance);
     if let Some(block) = block {
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
@@ -668,37 +1254,85 @@ fn render(current: &str, block: Option<&str>) -> String {
     next
 }
 
-fn strip_managed(current: &str) -> String {
-    let mut kept = String::with_capacity(current.len());
-    let mut inside = false;
-    for line in current.lines() {
+/// Drops this instance's block and the untagged one of an older version; the
+/// blocks of other instances stay.
+fn strip_managed(current: &str, instance: &str) -> String {
+    strip_blocks(
+        current,
+        &block_marks(instance, HOSTS_BEGIN_TEXT, HOSTS_END_TEXT),
+        usize::MAX,
+        |_, line| {
+            let mut words = line.split_whitespace();
+            let address = words.next().and_then(|word| word.parse::<IpAddr>().ok());
+            address.is_some() && words.next().is_some()
+        },
+    )
+}
+
+/// Removes the blocks that start with one of the begin lines and end with the
+/// matching end line.
+///
+/// A begin line whose end line is gone (edited by hand, or cut short by a
+/// crash) must not swallow everything after it, which would include the
+/// user's own lines and the blocks of other instances. Then the begin line
+/// goes together with the lines right after it that look like the entries this
+/// program writes (`is_entry` is given each one's position, at most `max_entries` of them), and nothing
+/// else.
+fn strip_blocks(
+    text: &str,
+    marks: &[(String, String)],
+    max_entries: usize,
+    is_entry: impl Fn(usize, &str) -> bool,
+) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
         let trimmed = line.trim();
-        if inside {
-            if trimmed == HOSTS_END {
-                inside = false;
+        if let Some((_, end)) = marks.iter().find(|(begin, _)| trimmed == begin) {
+            let closed = lines[index + 1..]
+                .iter()
+                .map(|line| line.trim())
+                .take_while(|line| !line.starts_with("# latchet") || line == end)
+                .position(|line| line == end);
+            if let Some(offset) = closed {
+                index += offset + 2;
+            } else {
+                let orphans = lines[index + 1..]
+                    .iter()
+                    .take(max_entries)
+                    .enumerate()
+                    .take_while(|(position, line)| is_entry(*position, line.trim()))
+                    .count();
+                tracing::warn!(
+                    "a block of Latchet lines has no end line; its entries were removed"
+                );
+                index += 1 + orphans;
             }
-            continue;
-        }
-        if trimmed == HOSTS_BEGIN {
-            inside = true;
             continue;
         }
         kept.push_str(line);
         kept.push('\n');
+        index += 1;
     }
     kept
 }
 
-fn block(entries: &[(IpAddr, String)]) -> String {
+fn block(instance: &str, entries: &[(IpAddr, String)]) -> String {
     let mut lines: Vec<(IpAddr, &str)> = entries
         .iter()
         .filter(|(address, name)| !address.is_unspecified() && valid_host_name(name))
         .map(|(address, name)| (*address, name.as_str()))
         .collect();
-    lines.sort();
-    lines.dedup();
+    // Grouped by address, but each address keeps the order the entries came
+    // in: a reverse lookup in the hosts file answers with the first name on an
+    // address, which must be the full name, as the answerer's PTR record is.
+    lines.sort_by_key(|(address, _)| *address);
+    let mut seen = std::collections::HashSet::new();
+    lines.retain(|line| seen.insert(*line));
     let mut out = String::new();
-    out.push_str(HOSTS_BEGIN);
+    out.push_str(&mark(instance, HOSTS_BEGIN_TEXT));
     out.push('\n');
     for (address, name) in lines {
         out.push_str(&address.to_string());
@@ -706,7 +1340,7 @@ fn block(entries: &[(IpAddr, String)]) -> String {
         out.push_str(name);
         out.push('\n');
     }
-    out.push_str(HOSTS_END);
+    out.push_str(&mark(instance, HOSTS_END_TEXT));
     out.push('\n');
     out
 }
@@ -737,12 +1371,17 @@ pub(crate) fn valid_host_name(name: &str) -> bool {
 /// The file is restored to the exact bytes it had before the first write. The
 /// original is copied to a backup file before the first write, so a process that
 /// is killed without running its cleanup still restores the file on the next
-/// start. Every write goes through a temporary file and a rename, and falls back
+/// start, as long as the file still carries this daemon's block: one that was
+/// rewritten since (by DHCP, an administrator or another daemon) is newer than
+/// the backup and is kept. Every write goes through a temporary file and a rename, and falls back
 /// to an in-place write for a resolver file that is a mount point, as in a
 /// container.
 pub struct ResolvBlock {
     path: PathBuf,
     backup: PathBuf,
+    instance: String,
+    /// Why the file was not changed, when it could not or should not be.
+    blocked: Mutex<Option<String>>,
 }
 
 impl ResolvBlock {
@@ -750,7 +1389,25 @@ impl ResolvBlock {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let backup = PathBuf::from(format!("{}.latchet.bak", path.display()));
-        Self { path, backup }
+        Self {
+            path,
+            backup,
+            instance: String::new(),
+            blocked: Mutex::new(None),
+        }
+    }
+
+    /// Makes the block and its backup belong to one daemon.
+    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
+        self.instance = instance.into();
+        if !self.instance.is_empty() {
+            self.backup = PathBuf::from(format!(
+                "{}.latchet-{}.bak",
+                self.path.display(),
+                self.instance
+            ));
+        }
+        self
     }
 
     /// The file the block lives in.
@@ -764,52 +1421,139 @@ impl ResolvBlock {
     }
 
     /// Rewrites the managed block and reports whether the file changed.
+    ///
+    /// A file that is a link to another program's file, or that cannot be
+    /// written, is left as it is: the names are then carried by the hosts
+    /// file, and [ResolvBlock::conflict] says why the file was not used.
     pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
+        let _lock = lock_directory_of(&self.path);
+        let reason = managed_elsewhere(&self.path)
+            .map(|target| format!("it is a link to {target}, which another program manages"))
+            .or_else(|| {
+                // Two daemons that each restore the file they found would put
+                // back each other's stale answerer; the first one keeps it.
+                read_file_or_empty(&self.path)
+                    .ok()
+                    .filter(|bytes| {
+                        other_instance_resolver(&String::from_utf8_lossy(bytes), &self.instance)
+                    })
+                    .map(|_| String::from("another Latchet daemon on this host manages it"))
+            });
+        let result = match reason {
+            Some(reason) => Err(io::Error::other(reason)),
+            None => self.write_block(resolver, domains),
+        };
+        let mut blocked = self
+            .blocked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match result {
+            Ok(changed) => {
+                *blocked = None;
+                Ok(changed)
+            }
+            Err(error) => {
+                *blocked = Some(plain_reason(&error));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Why the last write left the file alone, as a conflict to tell the user.
+    pub fn conflict(&self) -> Option<crate::sys::resolver::ResolverConflict> {
+        let reason = self
+            .blocked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        Some(crate::sys::resolver::ResolverConflict {
+            place: format!("{} ({reason})", self.path.display()),
+            did: String::from(
+                "Latchet did not change the file and uses the hosts file for the names.",
+            ),
+            todo: String::from("Let Latchet write the file, or start without --dns=resolv-conf."),
+        })
+    }
+
+    fn write_block(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
         let suffixes = &domains.search;
         let original = self.original()?;
         let original = String::from_utf8_lossy(&original);
-        let next = render_resolver(&original, resolver, suffixes);
+        let next = render_resolver(&original, resolver, suffixes, &self.instance);
         let current = read_file_or_empty(&self.path)?;
         if current == next.as_bytes() {
             return Ok(false);
         }
-        write_file(&self.path, next.as_bytes())?;
+        write_file(&self.path, next.as_bytes(), &self.instance)?;
         Ok(true)
     }
 
     /// Restores the exact bytes the first run found and drops the backup.
+    ///
+    /// The backup is written back only while the file still carries this
+    /// daemon's block and no other daemon's. A file someone rewrote after a
+    /// crash holds newer settings than the backup; putting the backup back
+    /// would undo them, so only the stale backup goes.
     pub fn remove(&self) -> io::Result<bool> {
+        let _lock = lock_directory_of(&self.path);
         let original = match std::fs::read(&self.backup) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
         let current = read_file_or_empty(&self.path)?;
+        // A file that became another program's link after a crash is not ours
+        // to restore into either.
+        if managed_elsewhere(&self.path).is_some() || !self.holds_own_block(&current) {
+            std::fs::remove_file(&self.backup)?;
+            return Ok(false);
+        }
         let changed = current != original;
         if changed {
-            write_file(&self.path, &original)?;
+            write_file(&self.path, &original, &self.instance)?;
         }
         std::fs::remove_file(&self.backup)?;
         Ok(changed)
     }
 
+    /// True when `current` is still the file this daemon wrote: its block is
+    /// there and no other daemon's is.
+    fn holds_own_block(&self, current: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(current);
+        let own = mark(&self.instance, RESOLV_BEGIN_TEXT);
+        text.lines().any(|line| line.trim() == own)
+            && !other_instance_resolver(&text, &self.instance)
+    }
+
     /// The bytes the file had before this module touched it.
     ///
-    /// A backup that exists belongs to a run that did not clean up; it is the
-    /// original, and the file on disk is the rewritten one, so the original is
-    /// used as is.
+    /// A backup that exists while the file still carries this daemon's block
+    /// belongs to a run that did not clean up; it is the original, and the
+    /// file on disk is the rewritten one. A backup next to a file without the
+    /// block is older than the file and is replaced. A block an older version
+    /// without tags left is not part of the original: its answerer is gone.
+    /// The backup of such a version is not taken over, since nothing tells
+    /// whose it is.
     fn original(&self) -> io::Result<Vec<u8>> {
-        match std::fs::read(&self.backup) {
-            Ok(bytes) => Ok(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let current = read_file_or_empty(&self.path)?;
-                // The backup is written before the file is touched, so a crash
-                // after this point can still restore the original.
-                latchet_core::sys::write_atomic_private(&self.backup, &current)?;
-                Ok(current)
+        let current = read_file_or_empty(&self.path)?;
+        if self.holds_own_block(&current) {
+            match std::fs::read(&self.backup) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
         }
+        let text = String::from_utf8_lossy(&current);
+        let stripped = strip_resolver_managed(&text, &self.instance);
+        let original = if stripped == text {
+            current
+        } else {
+            stripped.into_bytes()
+        };
+        // The backup is written before the file is touched, so a crash after
+        // this point can still restore the original.
+        latchet_core::sys::write_atomic_private(&self.backup, &original)?;
+        Ok(original)
     }
 }
 
@@ -837,6 +1581,8 @@ pub enum Resolver {
     Dnsmasq(crate::sys::resolver::DnsmasqLink),
     /// Per-domain resolver files (macOS).
     Directory(crate::sys::resolver::ResolverDir),
+    /// Name Resolution Policy Table rules (Windows).
+    Nrpt(crate::sys::nrpt::NrptRules),
 }
 
 impl Resolver {
@@ -856,11 +1602,11 @@ impl Resolver {
             if let Some(link) = crate::sys::resolver::OpenresolvLink::detect(device, runner) {
                 return Some(Resolver::Openresolv(link));
             }
-            return Some(Resolver::Managed(ResolvBlock::new(
-                options.resolv_path.clone(),
-            )));
+            return Some(Resolver::Managed(
+                ResolvBlock::new(options.resolv_path.clone()).with_instance(&options.instance),
+            ));
         }
-        crate::sys::resolver::detect(device, runner)
+        crate::sys::resolver::detect(device, &options.instance, runner)
     }
 
     /// What the connection is called in messages.
@@ -872,6 +1618,7 @@ impl Resolver {
             Resolver::Openresolv(_) => "openresolv",
             Resolver::Dnsmasq(_) => "dnsmasq",
             Resolver::Directory(_) => "resolver files",
+            Resolver::Nrpt(_) => "NRPT",
         }
     }
 
@@ -884,7 +1631,45 @@ impl Resolver {
             Resolver::Openresolv(link) => link.write(resolver, domains),
             Resolver::Dnsmasq(link) => link.write(resolver, domains),
             Resolver::Directory(files) => files.write(resolver, domains),
+            Resolver::Nrpt(rules) => rules.write(resolver, domains),
         }
+    }
+
+    /// What of other programs the connection found covering the network's
+    /// domains and left alone. Reading it may run a command, so it is asked
+    /// for only when a name does not resolve.
+    pub fn conflicts(&self, domains: &Domains) -> Vec<crate::sys::resolver::ResolverConflict> {
+        match self {
+            Resolver::Managed(block) => block.conflict().into_iter().collect(),
+            Resolver::Resolved(link) => link.conflicts(domains),
+            Resolver::Directory(files) => files.conflicts(domains),
+            Resolver::Nrpt(rules) => rules.conflicts(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Where another program kept the network's domain for itself, so the
+    /// last write did not connect the answerer for it, when that happened.
+    ///
+    /// Only connections that step aside for another program's configuration
+    /// say so: the NRPT rules, the resolver files and the resolver file
+    /// block. The others are connected per link next to whatever else is
+    /// there. Reading it costs no command.
+    pub fn left_to_others(&self, domains: &Domains) -> Option<String> {
+        let conflicts = match self {
+            Resolver::Managed(block) => block.conflict().into_iter().collect(),
+            Resolver::Directory(files) => files.conflicts(domains),
+            Resolver::Nrpt(rules) => rules.conflicts(),
+            _ => Vec::new(),
+        };
+        conflicts.into_iter().next().map(|conflict| conflict.place)
+    }
+
+    /// True when the connection is systemd-resolved and the C library of this
+    /// machine does not go through it, so only programs that ask resolved
+    /// directly get the per-domain settings.
+    pub fn libc_bypasses_resolver(&self) -> bool {
+        matches!(self, Resolver::Resolved(_)) && !crate::sys::resolver::libc_reaches_resolved_now()
     }
 
     /// Restores the resolver configuration this process found.
@@ -896,8 +1681,80 @@ impl Resolver {
             Resolver::Openresolv(link) => link.revert(),
             Resolver::Dnsmasq(link) => link.revert(),
             Resolver::Directory(files) => files.revert(),
+            Resolver::Nrpt(rules) => rules.revert(),
         }
     }
+}
+
+/// The error text without the operating system's code, which only the
+/// developers read.
+pub(crate) fn plain_reason(error: &io::Error) -> String {
+    let text = error.to_string();
+    match text.find(" (os error") {
+        Some(end) => text[..end].to_owned(),
+        None => text,
+    }
+}
+
+/// Where `path` really is, when it is a link into a place only another
+/// program writes: the runtime directories of the system's resolvers.
+///
+/// A link into an ordinary file stays a link and is written through, so the
+/// machine keeps what it had after the restore.
+fn managed_elsewhere(path: &Path) -> Option<String> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return None;
+    }
+    let target = std::fs::canonicalize(path)
+        .or_else(|_| std::fs::read_link(path))
+        .ok()?;
+    // macOS resolves /var/run to /private/var/run.
+    [
+        "/run/",
+        "/var/run/",
+        "/private/var/run/",
+        "/usr/lib/systemd/",
+        "/lib/systemd/",
+    ]
+    .iter()
+    .any(|prefix| target.starts_with(prefix))
+    .then(|| target.display().to_string())
+}
+
+/// True when `text` holds the resolver block of another daemon than
+/// `instance`. The untagged block of an older version is every daemon's to
+/// clean up and does not count.
+fn other_instance_resolver(text: &str, instance: &str) -> bool {
+    let own = mark(instance, RESOLV_BEGIN_TEXT);
+    let tail = format!("]: {RESOLV_BEGIN_TEXT}");
+    text.lines()
+        .map(str::trim)
+        .any(|line| line != own && line.starts_with("# latchet[") && line.ends_with(&tail))
+}
+
+/// The temporary file a daemon writes before it renames it over `name`;
+/// each daemon has its own, so two never write into one.
+fn temporary_name(name: &str, instance: &str) -> String {
+    if instance.is_empty() {
+        format!(".{name}.latchet.tmp")
+    } else {
+        format!(".{name}.latchet-{instance}.tmp")
+    }
+}
+
+/// Locks the directory of a file several daemons on this host change, while
+/// one of them reads, changes and writes it back; without it each would
+/// write back what it read and drop the other's block. The lock is advisory
+/// and released when the returned handle is dropped. Where the directory
+/// cannot be locked the file is changed without it.
+fn lock_directory_of(path: &Path) -> Option<std::fs::File> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = std::fs::File::open(parent).ok()?;
+    directory.lock().ok()?;
+    Some(directory)
 }
 
 fn read_file_or_empty(path: &Path) -> io::Result<Vec<u8>> {
@@ -914,7 +1771,7 @@ fn read_file_or_empty(path: &Path) -> io::Result<Vec<u8>> {
 /// reader never sees a half written resolver file; a file that is a mount point
 /// (a container's resolver file usually is) cannot be replaced that way and is
 /// written in place instead.
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_file(path: &Path, bytes: &[u8], instance: &str) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -927,26 +1784,49 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // must stay one: a rename would replace the link with a plain file, and the
     // machine would keep stale name servers after this process restored it.
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        // A link to nothing is not followed: writing would create a file
+        // wherever it points.
+        if std::fs::metadata(path).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is a link to a file that does not exist", path.display()),
+            ));
+        }
         return std::fs::write(path, bytes);
     }
-    let temporary = parent.join(format!(".{name}.latchet.tmp"));
+    let temporary = parent.join(temporary_name(name, instance));
     let _ = std::fs::remove_file(&temporary);
     let metadata = std::fs::metadata(path).ok();
-    let prepared = std::fs::write(&temporary, bytes).and_then(|()| {
+    // Every program reads the resolver file; a new one must not inherit the
+    // daemon's umask.
+    let prepared = crate::sys::tun::create_world_readable(&temporary).and_then(|mut file| {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
         if let Some(metadata) = metadata.as_ref() {
-            std::fs::set_permissions(&temporary, metadata.permissions())?;
+            file.set_permissions(metadata.permissions())?;
         }
         Ok(())
     });
-    if prepared.is_ok() && std::fs::rename(&temporary, path).is_ok() {
+    let renamed = prepared.and_then(|()| std::fs::rename(&temporary, path));
+    let Err(error) = renamed else {
         return Ok(());
-    }
+    };
     let _ = std::fs::remove_file(&temporary);
+    // Only a file that exists can be a mount point a rename cannot replace;
+    // writing in place there keeps its permissions.
+    if metadata.is_none() {
+        return Err(error);
+    }
     std::fs::write(path, bytes)
 }
 
 /// Renders the resolver file with the managed block on top.
-fn render_resolver(original: &str, resolver: Ipv4Addr, suffixes: &[String]) -> String {
+fn render_resolver(
+    original: &str,
+    resolver: Ipv4Addr,
+    suffixes: &[String],
+    instance: &str,
+) -> String {
     let mut search: Vec<String> = Vec::new();
     for suffix in suffixes {
         if valid_host_name(suffix) && !search.contains(suffix) {
@@ -967,9 +1847,9 @@ fn render_resolver(original: &str, resolver: Ipv4Addr, suffixes: &[String]) -> S
             }
         }
     }
-    let kept = strip_resolver_managed(original);
+    let kept = strip_resolver_managed(original, instance);
     let mut out = String::new();
-    out.push_str(RESOLV_BEGIN);
+    out.push_str(&mark(instance, RESOLV_BEGIN_TEXT));
     out.push('\n');
     out.push_str("nameserver ");
     out.push_str(&resolver.to_string());
@@ -979,7 +1859,7 @@ fn render_resolver(original: &str, resolver: Ipv4Addr, suffixes: &[String]) -> S
         out.push_str(&search.join(" "));
         out.push('\n');
     }
-    out.push_str(RESOLV_END);
+    out.push_str(&mark(instance, RESOLV_END_TEXT));
     out.push('\n');
     // The original follows without its own search and domain directives: the
     // resolver lets the last one win, so the merged list above must be the only
@@ -996,25 +1876,17 @@ fn render_resolver(original: &str, resolver: Ipv4Addr, suffixes: &[String]) -> S
 }
 
 /// Removes a managed resolver block left in the text.
-fn strip_resolver_managed(text: &str) -> String {
-    let mut kept = String::with_capacity(text.len());
-    let mut inside = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if inside {
-            if trimmed == RESOLV_END {
-                inside = false;
-            }
-            continue;
-        }
-        if trimmed == RESOLV_BEGIN {
-            inside = true;
-            continue;
-        }
-        kept.push_str(line);
-        kept.push('\n');
-    }
-    kept
+fn strip_resolver_managed(text: &str, instance: &str) -> String {
+    // The block holds one nameserver line and at most one search line.
+    strip_blocks(
+        text,
+        &block_marks(instance, RESOLV_BEGIN_TEXT, RESOLV_END_TEXT),
+        2,
+        |position, line| match position {
+            0 => line.starts_with("nameserver "),
+            _ => line.starts_with("search "),
+        },
+    )
 }
 
 /// How the bridge runs.
@@ -1022,12 +1894,9 @@ fn strip_resolver_managed(text: &str) -> String {
 pub struct TunOptions {
     /// Interface name; the kernel appends a number when the name is taken.
     pub device_name: String,
-    /// This node's own overlay address.
-    pub address: Ipv4Addr,
-    /// Network address of the overlay subnet.
-    pub overlay: Ipv4Addr,
-    /// Prefix length of the overlay subnet.
-    pub prefix_len: u8,
+    /// The local address block: the device gets its adapter address and the
+    /// whole block is routed into the device.
+    pub block: LocalBlock,
     /// Optional derived IPv6 overlay address of this node.
     pub address_v6: Option<Ipv6Addr>,
     /// Optional IPv6 overlay subnet (network address and prefix length).
@@ -1038,30 +1907,41 @@ pub struct TunOptions {
     pub hosts_path: PathBuf,
     /// The resolver file whose managed block sends suffix queries to the node.
     pub resolv_path: PathBuf,
-    /// Answer DNS queries on the reserved address and map route host names.
+    /// The tag of this daemon in the shared files; see [instance_tag].
+    pub instance: String,
+    /// Connect the answerer to the system resolver.
     pub dns: bool,
     /// Write the resolver file instead of looking for a per-domain connection.
     pub dns_resolv_conf: bool,
+    /// The node's state directory, where the routing rules it writes are
+    /// noted so that a killed run's rules can be removed at the next start.
+    pub state_dir: Option<PathBuf>,
 }
 
+/// The interface name the bridge asks for.
+pub const DEVICE_NAME: &str = "latchet0";
+
+/// The system resolver file.
+pub const RESOLV_PATH: &str = "/etc/resolv.conf";
+
 impl TunOptions {
-    /// Options for one overlay subnet and this node's address in it.
-    pub fn new(address: Ipv4Addr, overlay: Ipv4Addr, prefix_len: u8) -> Self {
+    /// Options for one local address block.
+    pub fn new(block: LocalBlock) -> Self {
         Self {
-            device_name: String::from("latchet0"),
-            address,
-            overlay,
-            prefix_len,
+            device_name: String::from(DEVICE_NAME),
+            block,
             address_v6: None,
             overlay_v6: None,
             // RFC 8200 and Linux require at least a 1280-byte MTU to attach IPv6
             // addresses and routes to a TUN interface; TCP streams and fragmented
             // UDP datagrams run over smaller QUIC initial MTUs without issue.
             mtu: 1280,
-            hosts_path: PathBuf::from("/etc/hosts"),
-            resolv_path: PathBuf::from("/etc/resolv.conf"),
+            hosts_path: crate::sys::tun::default_hosts_path(),
+            resolv_path: PathBuf::from(RESOLV_PATH),
+            instance: String::new(),
             dns: false,
             dns_resolv_conf: false,
+            state_dir: None,
         }
     }
 }
@@ -1072,22 +1952,24 @@ impl TunOptions {
 /// block; [TunBridge::shutdown] does the same and reports cleanup failures.
 pub struct TunBridge {
     device_name: String,
-    hosts: HostsBlock,
+    block: LocalBlock,
     route: RoutePlan,
     /// Kernel routes for the IP and CIDR targets of the routes this node may
-    /// use, installed in addition to the overlay route.
+    /// use, installed in addition to the block route.
     extra_routes: Mutex<Vec<RoutePlan>>,
-    /// Routes the DNS and mapping configuration always needs.
-    fixed_routes: Vec<RoutePlan>,
-    /// The resolver configuration, when DNS answering is enabled.
-    resolv: Option<Resolver>,
-    /// Channel that hands new DNS records to the packet loop.
-    dns_updates: Option<mpsc::Sender<StackUpdate>>,
+    /// Routes the IPv6 mapping configuration always needs.
+    fixed_routes: Mutex<Vec<RoutePlan>>,
+    /// The hosts block and the resolver connection.
+    files: Arc<Mutex<NameFiles>>,
+    /// The stack's answerer, shared with the extra DNS listeners.
+    responder: Arc<Mutex<Responder>>,
     runner: Arc<dyn CommandRunner>,
     shutdown: watch::Sender<bool>,
     closed: watch::Receiver<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     cleaned: AtomicBool,
+    /// True when the stack and the device were given the IPv6 overlay.
+    ipv6: bool,
 }
 
 impl std::fmt::Debug for TunBridge {
@@ -1107,38 +1989,33 @@ impl TunBridge {
     pub async fn start(
         mut options: TunOptions,
         network: Arc<dyn PeerNetwork>,
-    ) -> Result<Self, ErrorObject> {
+    ) -> Result<Self, BridgeStartError> {
         let device = TunDevice::open(&TunConfig {
             name: options.device_name.clone(),
-            address: options.address,
+            address: options.block.self_addr(),
             mtu: options.mtu,
         })
         .map_err(|error| match error.kind() {
             io::ErrorKind::PermissionDenied => permission_failure("create the TUN device", &error),
-            _ => io_failure(format!("The TUN device could not be created: {error}.")).with_hint(
-                "Check that the system provides /dev/net/tun and that TUN support is enabled in the kernel.",
-            ),
+            _ => crate::sys::tun::open_failure(&error),
         })?;
         let name = device.name().to_owned();
         info!(device = %name, "TUN device created");
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
-        if let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) {
-            if let Err(error) = configure_ipv6_address(runner.as_ref(), &name, addr6, prefix6) {
-                warn!(
-                    device = %name,
-                    %error,
-                    "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
-                );
-                options.address_v6 = None;
-                options.overlay_v6 = None;
-            }
-        }
+        let owner = reserved_ipv6_owner(&name);
+        give_device_ipv6(runner.as_ref(), &name, &mut options, owner);
         start_with_io(device, name, options, network, runner).await
     }
 
     /// The interface name the kernel assigned.
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// True when the device carries the IPv6 overlay: it was asked for and
+    /// the device accepted the address.
+    pub fn has_ipv6(&self) -> bool {
+        self.ipv6
     }
 
     /// Waits until the packet loop stopped, by itself or after [shutdown].
@@ -1156,23 +2033,7 @@ impl TunBridge {
         }
     }
 
-    /// Replaces the managed hosts block.
-    ///
-    /// The daemon calls this whenever a network map is applied, with the
-    /// entries from [hosts_entries].
-    pub fn update_hosts(&self, entries: &[(IpAddr, String)]) -> Result<(), ErrorObject> {
-        self.hosts
-            .write(entries)
-            .map(|_changed| ())
-            .map_err(|error| {
-                io_failure(format!(
-                    "The managed hosts block could not be updated: {error}."
-                ))
-            })
-    }
-
-    /// Installs the kernel routes for the peers and the route targets this
-    /// node may reach; a peer is passed as its address with prefix 32.
+    /// Installs the kernel routes for the route targets this node may reach.
     ///
     /// Only addresses and CIDRs are installed: a host name target can only be
     /// reached through the proxy, because the kernel route table has no entry to
@@ -1189,7 +2050,7 @@ impl TunBridge {
                 desired.push(plan);
             }
         }
-        desired.extend(self.fixed_routes.iter().cloned());
+        desired.extend(self.fixed_routes().iter().cloned());
         let mut installed = self
             .extra_routes
             .lock()
@@ -1198,57 +2059,92 @@ impl TunBridge {
         Ok(())
     }
 
-    /// Replaces the names the DNS answerer knows and the resolver block.
-    ///
-    /// The daemon calls this whenever a network map is applied and once when the
-    /// bridge starts. The records go to the packet loop through a bounded
-    /// channel; a full channel means the loop has not caught up, and dropping the
-    /// update is safe because the next map replaces it. The resolver block
-    /// points the local resolver at the reserved address and names the suffixes
-    /// the answerer answers for.
-    pub fn update_dns(&self, records: &Records, domains: &Domains) -> Result<(), ErrorObject> {
-        if let Some(updates) = self.dns_updates.as_ref() {
-            match updates.try_send(StackUpdate::DnsRecords(Box::new(records.clone()))) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(io_failure(String::from(
-                        "The packet loop stopped, so the DNS records cannot be updated.",
-                    )))
+    fn fixed_routes(&self) -> std::sync::MutexGuard<'_, Vec<RoutePlan>> {
+        self.fixed_routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Takes IPv6 off the device: its overlay address and every IPv6 route.
+    /// Failures are logged; what is left is removed with the device.
+    pub fn withdraw_ipv6(&self, address: Option<Ipv6Addr>) {
+        self.fixed_routes().retain(|plan| !plan.is_v6());
+        let mut installed = self
+            .extra_routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        installed.retain(|plan| {
+            if plan.is_v6() {
+                if let Err(error) = plan.remove(self.runner.as_ref()) {
+                    warn!(route = %plan.cidr(), %error, "an IPv6 route could not be removed");
                 }
+                false
+            } else {
+                true
             }
+        });
+        if let Some(address) = address {
+            remove_ipv6_address(
+                self.runner.as_ref(),
+                &self.device_name,
+                address,
+                OVERLAY_V6_PREFIX,
+            );
         }
-        if let Some(resolv) = self.resolv.as_ref() {
-            resolv
-                .write(DNS_OVERLAY_ADDR, domains)
-                .map_err(|error| permission_failure("update the system resolver", &error))?;
-        }
-        Ok(())
+    }
+
+    /// The hosts block and the resolver connection, for the name task.
+    pub fn name_files(&self) -> Arc<Mutex<NameFiles>> {
+        Arc::clone(&self.files)
+    }
+
+    /// The answerer, for new records and for the extra DNS listeners.
+    pub fn responder(&self) -> Arc<Mutex<Responder>> {
+        Arc::clone(&self.responder)
     }
 
     /// What the DNS answerer is connected to, when it is.
     pub fn dns_connection(&self) -> Option<&'static str> {
-        self.resolv.as_ref().map(Resolver::kind)
+        lock_files(&self.files).resolver_kind()
     }
 
-    /// The address the DNS answerer listens on, when DNS answering is enabled.
-    pub fn dns_address(&self) -> Option<Ipv4Addr> {
-        self.resolv.as_ref().map(|_| DNS_OVERLAY_ADDR)
+    /// The local address block of the bridge.
+    pub fn block(&self) -> LocalBlock {
+        self.block
     }
 
-    /// Stops the bridge and removes the route and the managed hosts block.
-    pub fn shutdown(self) -> Result<(), ErrorObject> {
-        self.cleanup()
-            .map_err(|error| io_failure(format!("The TUN mode cleanup failed: {error}.")))
+    /// Stops the bridge, removes the route and the managed hosts block, and
+    /// waits until the packet loop has let go of the device.
+    ///
+    /// The device is closed when this returns: a Wintun adapter with the same
+    /// fixed GUID, or a device with the same name and address, can be created
+    /// again at once.
+    pub async fn shutdown(self) -> Result<(), ErrorObject> {
+        let result = self.release();
+        for task in self.take_tasks() {
+            task.abort();
+            let _ = task.await;
+        }
+        result.map_err(|error| io_failure(format!("The TUN mode cleanup failed: {error}.")))
     }
 
-    fn cleanup(&self) -> io::Result<()> {
+    fn take_tasks(&self) -> Vec<JoinHandle<()>> {
+        self.tasks
+            .lock()
+            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .unwrap_or_default()
+    }
+
+    /// Removes the routes and the name files, once.
+    fn release(&self) -> io::Result<()> {
         self.shutdown.send_replace(true);
         let first = !self.cleaned.swap(true, Ordering::AcqRel);
         let mut result = Ok(());
         if first {
             // Remove the routes first: after this the kernel stops handing
             // overlay and routed packets to the device, so the file edits that
-            // follow cannot race new flows.
+            // follow cannot race new flows. The fixed routes are among the
+            // installed ones; a fixed route that failed to install is not.
             if let Ok(mut routes) = self.extra_routes.lock() {
                 for plan in routes.drain(..) {
                     if let Err(error) = plan.remove(self.runner.as_ref()) {
@@ -1258,32 +2154,13 @@ impl TunBridge {
                     }
                 }
             }
-            for plan in &self.fixed_routes {
-                if let Err(error) = plan.remove(self.runner.as_ref()) {
-                    if result.is_ok() {
-                        result = Err(error);
-                    }
-                }
-            }
-            if let Some(resolv) = self.resolv.as_ref() {
-                if let Err(error) = resolv.remove() {
-                    if result.is_ok() {
-                        result = Err(error);
-                    }
-                }
-            }
             if let Err(error) = self.route.remove(self.runner.as_ref()) {
                 result = Err(error);
             }
-            if let Err(error) = self.hosts.remove() {
+            if let Err(error) = lock_files(&self.files).close() {
                 if result.is_ok() {
                     result = Err(error);
                 }
-            }
-        }
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for task in tasks.drain(..) {
-                task.abort();
             }
         }
         result
@@ -1292,23 +2169,110 @@ impl TunBridge {
 
 impl Drop for TunBridge {
     fn drop(&mut self) {
-        if let Err(error) = self.cleanup() {
+        if let Err(error) = self.release() {
             warn!(%error, "TUN mode cleanup failed");
         }
+        // Without an await the device closes a moment later, when the
+        // runtime drops the aborted packet loop.
+        for task in self.take_tasks() {
+            task.abort();
+        }
     }
+}
+
+/// Why a TUN bridge did not start.
+#[derive(Debug)]
+pub enum BridgeStartError {
+    /// The route for the block could not be installed because another routing
+    /// table holds the block; another block may work.
+    BlockTaken(String),
+    /// Anything else.
+    Failed(ErrorObject),
+}
+
+impl std::fmt::Display for BridgeStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BridgeStartError::BlockTaken(reason) => f.write_str(reason),
+            BridgeStartError::Failed(error) => f.write_str(&error.message),
+        }
+    }
+}
+
+impl From<ErrorObject> for BridgeStartError {
+    fn from(error: ErrorObject) -> Self {
+        BridgeStartError::Failed(error)
+    }
+}
+
+/// The start error of a block route that could not be added.
+pub fn block_route_failure(error: io::Error) -> BridgeStartError {
+    if error.kind() == io::ErrorKind::AddrInUse {
+        return BridgeStartError::BlockTaken(error.to_string());
+    }
+    BridgeStartError::Failed(io_failure(format!(
+        "The local address route could not be added: {error}."
+    )))
 }
 
 /// Starts the bridge over an arbitrary packet interface.
 ///
 /// Tests use this with an in-memory pair; [TunBridge::start] passes the real
 /// device.
+/// The other device on this host that routes the reserved IPv6 range of
+/// mapped names, when there is one.
+///
+/// The range is the same for every daemon, so a second daemon that routed it
+/// too would take the first one's IPv6 connections and remove its routes on
+/// exit. The first one keeps it; the second runs IPv4 only.
+pub fn reserved_ipv6_owner(device: &str) -> Option<String> {
+    crate::sys::host_net::route_device_v6(HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX)
+        .ok()
+        .flatten()
+        .filter(|owner| owner != device)
+}
+
+/// Adds the IPv6 overlay address to the device, or drops IPv6 from `options`
+/// when the device refuses it or `owner`, another device, routes the reserved
+/// range already, so the stack, the names and the leak check carry only what
+/// the device really has.
+fn give_device_ipv6(
+    runner: &dyn CommandRunner,
+    device: &str,
+    options: &mut TunOptions,
+    owner: Option<String>,
+) {
+    let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) else {
+        return;
+    };
+    if let Some(owner) = owner {
+        warn!(
+            device = %device,
+            %owner,
+            "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
+        );
+        options.address_v6 = None;
+        options.overlay_v6 = None;
+        return;
+    }
+    if let Err(error) = configure_ipv6_address(runner, device, addr6, prefix6) {
+        warn!(
+            device = %device,
+            %error,
+            "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
+        );
+        options.address_v6 = None;
+        options.overlay_v6 = None;
+    }
+}
+
 async fn start_with_io<IO: IpPacketIo + 'static>(
     io: IO,
     device_name: String,
     options: TunOptions,
     network: Arc<dyn PeerNetwork>,
     runner: Arc<dyn CommandRunner>,
-) -> Result<TunBridge, ErrorObject> {
+) -> Result<TunBridge, BridgeStartError> {
     start_with_io_and_resolver(io, device_name, options, network, runner, None).await
 }
 
@@ -1319,76 +2283,65 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     network: Arc<dyn PeerNetwork>,
     runner: Arc<dyn CommandRunner>,
     resolver: Option<Resolver>,
-) -> Result<TunBridge, ErrorObject> {
-    let route = RoutePlan::relay_hops(device_name.clone())?;
-    route.add(runner.as_ref()).map_err(|error| {
-        io_failure(format!(
-            "The relay hop address route could not be added: {error}."
-        ))
-    })?;
-    let hosts = HostsBlock::new(options.hosts_path.clone());
+) -> Result<TunBridge, BridgeStartError> {
+    let block = options.block;
+    let route = RoutePlan::block(block, device_name.clone())?
+        .with_rule_record(options.state_dir.as_deref());
+    route.add(runner.as_ref()).map_err(block_route_failure)?;
+    let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
     // Writing an empty block first removes a block left behind by a previous
     // run that did not shut down cleanly.
+    // A hosts file that cannot be written does not stop TUN mode: the
+    // resolver connection can carry the names, and when it cannot either, the
+    // name check tells the user which file and why.
     if let Err(error) = hosts.write(&[]) {
-        let _ = route.remove(runner.as_ref());
-        return Err(permission_failure("update the hosts file", &error));
+        warn!(%error, "the managed hosts block could not be written");
     }
     let resolv = match resolver {
         Some(resolver) => Some(resolver),
         None => Resolver::for_options(&options, &device_name, Arc::clone(&runner)),
     };
-    // Without a way to hand the answerer the right domains only the hosts file
-    // names the peers; the resolver file is not touched unless asked for.
-    let dns_active = options.dns && resolv.is_some();
     if options.dns && resolv.is_none() {
         warn!(
             "this machine has no per-domain resolver to connect the DNS answerer to; only the hosts file names the peers (use --dns=resolv-conf to rewrite the resolver file)"
         );
     }
-    let mut stack_config = StackConfig::new(options.overlay, options.prefix_len);
+    // The answerer always runs: the hosts block and the pinned addresses need
+    // no resolver, and a container may query it on the extra address.
+    let mut stack_config = StackConfig::for_block(block);
     stack_config.mtu = options.mtu;
     stack_config.overlay_v6 = options.overlay_v6;
-    if dns_active {
-        stack_config.dns = Some(DNS_OVERLAY_ADDR);
-    }
     let stack = match Stack::new(stack_config) {
         Ok(stack) => stack,
         Err(error) => {
             let _ = hosts.remove();
             let _ = route.remove(runner.as_ref());
-            return Err(stack_failure(error));
+            return Err(stack_failure(error).into());
         }
     };
-    // The mapping table is shared by the answerer inside the stack, which hands
-    // addresses out, and the flow tasks, which turn a connection to one of those
-    // addresses back into the host name a route covers.
-    let mapping = stack.mapping();
-    // The answerer and the mapped names live outside the overlay: the host has to
-    // route both into the device, or a local application would send the query and
-    // the connection to its ordinary network.
+    let (Some(responder), mapping) = (stack.responder(), stack.mapping()) else {
+        let _ = hosts.remove();
+        let _ = route.remove(runner.as_ref());
+        return Err(io_failure(String::from(
+            "The TUN packet stack started without its DNS answerer.",
+        ))
+        .into());
+    };
+    let files = Arc::new(Mutex::new(NameFiles::new(Some(hosts), resolv, block.dns())));
+    // The mapped IPv6 names live outside the block; the host has to route them
+    // into the device, or a local application would send the connection to its
+    // ordinary network.
     let mut fixed_routes: Vec<RoutePlan> = Vec::new();
-    if dns_active {
-        for (address, prefix) in [
-            (DNS_OVERLAY_ADDR, 32u8),
-            (MAPPED_RANGES_CIDR.network(), MAPPED_RANGES_CIDR.prefix()),
-        ] {
-            match RoutePlan::new(address, prefix, device_name.clone()) {
-                Ok(plan) => fixed_routes.push(plan),
-                Err(error) => {
-                    let _ = hosts.remove();
-                    let _ = route.remove(runner.as_ref());
-                    return Err(error);
-                }
-            }
-        }
-        if options.overlay_v6.is_some() {
-            if let Ok(plan) = RoutePlan::new_v6(
-                HOST_MAPPING_IPV6_NET,
-                HOST_MAPPING_IPV6_PREFIX,
-                device_name.clone(),
-            ) {
-                fixed_routes.push(plan);
-            }
+    if options.overlay_v6.is_some() {
+        if let Ok(plan) = RoutePlan::new_v6(
+            HOST_MAPPING_IPV6_NET,
+            HOST_MAPPING_IPV6_PREFIX,
+            device_name.clone(),
+        ) {
+            fixed_routes.push(
+                plan.with_bypass_rule()
+                    .with_rule_record(options.state_dir.as_deref()),
+            );
         }
     }
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
@@ -1414,85 +2367,28 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         closed_tx,
         mapping,
         icmp_updates,
+        block,
     ));
     let bridge = TunBridge {
         device_name,
-        hosts,
+        block,
         route,
         extra_routes: Mutex::new(Vec::new()),
-        fixed_routes,
-        resolv,
-        dns_updates: Some(dns_updates),
+        fixed_routes: Mutex::new(fixed_routes),
+        files,
+        responder,
         runner,
         shutdown,
         closed,
         tasks: Mutex::new(vec![packet_loop, supervisor]),
         cleaned: AtomicBool::new(false),
+        ipv6: options.overlay_v6.is_some(),
     };
     // Install the routes the device needs before the caller treats the bridge as
     // started; a failure is logged by the route helper and does not stop the
     // bridge, because the kernel's own route for the device address is what ordinary traffic needs.
     let _ = bridge.update_routes(&[]);
     Ok(bridge)
-}
-
-/// The names this node and its peers answer to, as hosts file entries (IPv4 and IPv6).
-pub fn hosts_entries(netmap: &Netmap) -> Vec<(IpAddr, String)> {
-    let suffix = netmap.network.suffix.as_str();
-    let mut entries = Vec::with_capacity(4 * netmap.peers.len() + 4);
-    // The short name is written next to the full one: without a resolver there
-    // is no search domain, and a hosts file is the only thing that can make
-    // `ssh db` work.
-    entries.push((
-        IpAddr::V4(netmap.self_node.ip),
-        netmap.self_node.name.with_suffix(suffix),
-    ));
-    entries.push((
-        IpAddr::V4(netmap.self_node.ip),
-        netmap.self_node.name.as_str().to_owned(),
-    ));
-    if let Some(ip6) = netmap.self_node.ip6 {
-        entries.push((IpAddr::V6(ip6), netmap.self_node.name.with_suffix(suffix)));
-        entries.push((IpAddr::V6(ip6), netmap.self_node.name.as_str().to_owned()));
-    }
-    for peer in &netmap.peers {
-        entries.push((IpAddr::V4(peer.ip), peer.name.with_suffix(suffix)));
-        entries.push((IpAddr::V4(peer.ip), peer.name.as_str().to_owned()));
-        if let Some(ip6) = peer.ip6 {
-            entries.push((IpAddr::V6(ip6), peer.name.with_suffix(suffix)));
-            entries.push((IpAddr::V6(ip6), peer.name.as_str().to_owned()));
-        }
-    }
-    // An exact custom name points at the first visible target that is online, or
-    // at the first one when none is. A hosts file cannot choose again when a
-    // connection is made, and cannot hold a wildcard; the next map rewrites it.
-    for entry in netmap.names.iter().flatten() {
-        if entry.name.starts_with("*.") {
-            continue;
-        }
-        let chosen = entry
-            .targets
-            .iter()
-            .filter_map(|target| {
-                let key = target.node();
-                if key == netmap.self_node.key {
-                    return Some((true, netmap.self_node.ip, netmap.self_node.ip6));
-                }
-                netmap
-                    .peers
-                    .iter()
-                    .find(|peer| peer.key == key)
-                    .map(|peer| (peer.online, peer.ip, peer.ip6))
-            })
-            .min_by_key(|(online, _, _)| !*online);
-        if let Some((_, ip4, ip6)) = chosen {
-            entries.push((IpAddr::V4(ip4), entry.name.clone()));
-            if let Some(ip6) = ip6 {
-                entries.push((IpAddr::V6(ip6), entry.name.clone()));
-            }
-        }
-    }
-    entries
 }
 
 /// The IP and CIDR targets of the routes a node may use, for the kernel routes.
@@ -1503,20 +2399,6 @@ pub fn route_targets(routes: &[RouteOut]) -> Vec<(Ipv4Addr, u8)> {
     // The same rule the packet mode uses: an address or a network can become a
     // kernel route, a host name cannot.
     latchet_tun::ipv4_route_targets(routes)
-}
-
-/// The network's overlay range as status shows it.
-///
-/// The server reports the range at registration; before that, the only thing
-/// known for certain is this node's own address.
-pub fn overlay_range_text(
-    reported: Option<latchet_proto::ip::Ipv4Cidr>,
-    address: Ipv4Addr,
-) -> String {
-    match reported {
-        Some(range) => range.to_string(),
-        None => format!("{address}/32"),
-    }
 }
 
 /// The shared ping limits of one TUN bridge.
@@ -1562,9 +2444,9 @@ impl PingSlots {
     }
 }
 
-fn relay_hop_source(destination: IpAddr, relay: &str) -> IpAddr {
+fn relay_hop_source(block: LocalBlock, destination: IpAddr, relay: &str) -> IpAddr {
     match destination {
-        IpAddr::V4(_) => IpAddr::V4(latchet_proto::naming::relay_representative_address(relay)),
+        IpAddr::V4(_) => IpAddr::V4(block.relay_hop(relay)),
         IpAddr::V6(_) => IpAddr::V6(relay_representative_ipv6(relay)),
     }
 }
@@ -1577,6 +2459,7 @@ async fn supervise_flows(
     closed: watch::Sender<bool>,
     mapping: Option<Arc<MappingTable>>,
     updates: mpsc::Sender<StackUpdate>,
+    block: LocalBlock,
 ) {
     let mut flows = JoinSet::new();
     let pings = Arc::new(PingSlots::default());
@@ -1654,7 +2537,7 @@ async fn supervise_flows(
                         let hops = if route.relay.is_some() { 2 } else { 1 };
                         if u16::from(ttl) < hops {
                             if let Some(relay) = route.relay.as_ref() {
-                                let source = relay_hop_source(destination, relay.as_str());
+                                let source = relay_hop_source(block, destination, relay.as_str());
                                 if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
                                     let _ = updates.send(StackUpdate::Packet(error)).await;
                                 }
@@ -1700,7 +2583,7 @@ async fn supervise_flows(
                             let hops = routed.latchet_hops();
                             if ttl < hops {
                                 if let Some(relay) = routed.relay.as_ref() {
-                                    let source = relay_hop_source(destination, relay.as_str());
+                                    let source = relay_hop_source(block, destination, relay.as_str());
                                     if let Some(error) =
                                         latchet_tun::stack::time_exceeded(&packet, source)
                                     {
@@ -1713,10 +2596,9 @@ async fn supervise_flows(
                                 let Some(ping) = network.ping_exit(dest_v4, host.as_deref()) else {
                                     continue;
                                 };
-                                let Some(reply) = latchet_tun::stack::time_exceeded(
-                                    &packet,
-                                    IpAddr::V4(routed.router_ip),
-                                ) else {
+                                let Some(reply) = routed.router_ip.and_then(|router_ip| {
+                                    latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
+                                }) else {
                                     continue;
                                 };
                                 if !pings.admit(destination, ttl) {
@@ -1824,7 +2706,7 @@ async fn supervise_flows(
                         let hops = if route.relay.is_some() { 2 } else { 1 };
                         if u16::from(ttl) < hops {
                             if let Some(relay) = route.relay.as_ref() {
-                                let source = relay_hop_source(destination, relay.as_str());
+                                let source = relay_hop_source(block, destination, relay.as_str());
                                 if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
                                     let _ = updates.send(StackUpdate::Packet(error)).await;
                                 }
@@ -1866,7 +2748,7 @@ async fn supervise_flows(
                         let hops = routed.latchet_hops();
                         if ttl < hops {
                             if let Some(relay) = routed.relay.as_ref() {
-                                let source = relay_hop_source(destination, relay.as_str());
+                                let source = relay_hop_source(block, destination, relay.as_str());
                                 if let Some(error) =
                                     latchet_tun::stack::time_exceeded(&packet, source)
                                 {
@@ -1879,10 +2761,9 @@ async fn supervise_flows(
                             let Some(ping) = network.ping_exit(dest_v4, host.as_deref()) else {
                                 continue;
                             };
-                            let Some(reply) = latchet_tun::stack::time_exceeded(
-                                &packet,
-                                IpAddr::V4(routed.router_ip),
-                            ) else {
+                            let Some(reply) = routed.router_ip.and_then(|router_ip| {
+                                latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
+                            }) else {
                                 continue;
                             };
                             if !pings.admit(destination, ttl) {
@@ -2114,10 +2995,16 @@ mod tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const LOCAL_APP: Ipv4Addr = Ipv4Addr::new(10, 233, 0, 1);
-    const OVERLAY: Ipv4Addr = Ipv4Addr::new(10, 233, 0, 0);
-    const PREFIX_LEN: u8 = 24;
-    const REMOTE_IP: Ipv4Addr = Ipv4Addr::new(10, 233, 0, 5);
+    /// The adapter address of the first candidate block.
+    const LOCAL_APP: Ipv4Addr = Ipv4Addr::new(100, 127, 1, 1);
+    const OVERLAY: Ipv4Addr = Ipv4Addr::new(100, 127, 0, 0);
+    const PREFIX_LEN: u8 = 16;
+    /// An address in the pinned range of that block.
+    const REMOTE_IP: Ipv4Addr = Ipv4Addr::new(100, 127, 64, 5);
+
+    fn test_block() -> LocalBlock {
+        LocalBlock::candidates()[0]
+    }
     /// A destination outside the overlay that a route's target covers.
     const ROUTED_TARGET: Ipv4Addr = Ipv4Addr::new(10, 20, 0, 6);
     const WINDOW: u16 = 65535;
@@ -2166,6 +3053,294 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two daemons on one machine keep separate blocks; an untagged block of
+    /// an older version is cleaned up by either.
+    #[test]
+    fn hosts_blocks_of_two_instances_do_not_touch_each_other() {
+        let path = temp_dir().join("hosts");
+        std::fs::write(
+            &path,
+            format!("127.0.0.1 localhost\n{HOSTS_BEGIN}\n100.64.0.9 old.latchet.internal\n{HOSTS_END}\n"),
+        )
+        .expect("hosts");
+        let first = HostsBlock::new(&path).with_instance("aaaaaaaa");
+        let second = HostsBlock::new(&path).with_instance("bbbbbbbb");
+        let one = vec![(
+            IpAddr::from([100, 127, 0, 1]),
+            String::from("a.one.internal"),
+        )];
+        let two = vec![(
+            IpAddr::from([100, 128, 0, 1]),
+            String::from("b.two.internal"),
+        )];
+        first.write(&one).expect("first");
+        second.write(&[]).expect("second start");
+        second.write(&two).expect("second");
+        let written = std::fs::read_to_string(&path).expect("hosts");
+        assert!(written.contains("a.one.internal"), "{written}");
+        assert!(written.contains("b.two.internal"), "{written}");
+        assert!(!written.contains("old.latchet.internal"), "{written}");
+        assert!(written.contains("127.0.0.1 localhost"));
+        second.remove().expect("second stops");
+        let written = std::fs::read_to_string(&path).expect("hosts");
+        assert!(written.contains("a.one.internal"), "{written}");
+        assert!(!written.contains("b.two.internal"), "{written}");
+        first.remove().expect("first stops");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("hosts"),
+            "127.0.0.1 localhost\n"
+        );
+    }
+
+    /// A daemon that writes its hosts block while another one keeps
+    /// rewriting its own still finds its block afterwards: the other never
+    /// writes back a file it read before this write.
+    ///
+    /// Unix only: the lock is taken on the hosts directory, which Windows
+    /// cannot open as a file, and one daemon per machine is the Windows
+    /// support range.
+    #[cfg(unix)]
+    #[test]
+    fn a_hosts_block_written_while_another_daemon_writes_is_kept() {
+        let path = temp_dir().join("hosts");
+        for trial in 0..20u8 {
+            std::fs::write(&path, "127.0.0.1 localhost\n").expect("hosts");
+            let busy = HostsBlock::new(&path).with_instance("bbbbbbbb");
+            let started = Arc::new(std::sync::Barrier::new(2));
+            let writer = {
+                let started = Arc::clone(&started);
+                std::thread::spawn(move || {
+                    started.wait();
+                    for round in 0..50u8 {
+                        let entries = vec![(
+                            IpAddr::from([100, 127, 1, round]),
+                            String::from("b.two.internal"),
+                        )];
+                        busy.write(&entries).expect("write");
+                    }
+                })
+            };
+            started.wait();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let once = HostsBlock::new(&path).with_instance("aaaaaaaa");
+            once.write(&[(
+                IpAddr::from([100, 127, 0, 1]),
+                String::from("a.one.internal"),
+            )])
+            .expect("write");
+            writer.join().expect("writer");
+            let written = std::fs::read_to_string(&path).expect("hosts");
+            assert!(
+                written.contains("a.one.internal"),
+                "trial {trial}: {written}"
+            );
+            assert!(
+                written.contains("b.two.internal"),
+                "trial {trial}: {written}"
+            );
+        }
+    }
+
+    /// A second daemon with --dns=resolv-conf leaves the resolver file to the
+    /// first: restoring what each found would bring back a stale answerer.
+    #[test]
+    fn a_second_daemon_leaves_the_resolver_file_to_the_first() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        let original = "nameserver 1.1.1.1\n";
+        std::fs::write(&path, original).expect("resolver file");
+        let domains = Domains {
+            search: vec![String::from("latchet.internal")],
+            route: Vec::new(),
+        };
+        let first = ResolvBlock::new(&path).with_instance("aaaaaaaa");
+        let second = ResolvBlock::new(&path).with_instance("bbbbbbbb");
+        assert!(first
+            .write(Ipv4Addr::new(100, 127, 255, 53), &domains)
+            .expect("first"));
+        let by_first = std::fs::read_to_string(&path).expect("resolver file");
+        assert!(!second
+            .write(Ipv4Addr::new(198, 19, 255, 53), &domains)
+            .expect("second"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("resolver file"),
+            by_first
+        );
+        let conflict = second.conflict().expect("a conflict");
+        assert!(
+            conflict.place.contains("another Latchet daemon"),
+            "{conflict:?}"
+        );
+        assert!(!second.backup_path().exists());
+        second.remove().expect("second stops");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("resolver file"),
+            by_first
+        );
+        first.remove().expect("first stops");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("resolver file"),
+            original
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// macOS keeps the resolver runtime files under /private/var/run; a link
+    /// there belongs to the system.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolver_file_linked_into_the_macos_run_directory_is_managed_elsewhere() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("/private/var/run/resolv.conf", &path).expect("link");
+        assert_eq!(
+            managed_elsewhere(&path).as_deref(),
+            Some("/private/var/run/resolv.conf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_instance_tag_follows_the_state_directory() {
+        use latchet_core::state::StateLocation;
+        let one = instance_tag(&StateLocation::directory("/nonexistent/a"));
+        let two = instance_tag(&StateLocation::directory("/nonexistent/b"));
+        assert_eq!(one.len(), 8);
+        assert_ne!(one, two);
+        assert_eq!(
+            one,
+            instance_tag(&StateLocation::directory("/nonexistent/a"))
+        );
+        assert_eq!(instance_tag(&StateLocation::Memory), "00000000");
+    }
+
+    /// The resolver file backup is per instance. The untagged backup of an
+    /// older version is not taken over, since nothing tells whose it is, but
+    /// the untagged block it left is not restored either.
+    #[test]
+    fn an_untagged_resolver_backup_is_not_taken_over() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::fs::write(&path, "nameserver 10.0.0.1\n").expect("file");
+        let legacy = ResolvBlock::new(&path);
+        let legacy_backup = legacy.backup_path().to_path_buf();
+        legacy
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("older write");
+        assert!(legacy_backup.exists());
+        let block = ResolvBlock::new(&path).with_instance("aaaaaaaa");
+        assert_ne!(block.backup_path(), legacy_backup);
+        // A cleanup of this instance leaves the untagged file and backup alone.
+        let before = std::fs::read(&path).expect("file");
+        assert!(!block.remove().expect("nothing of ours"));
+        assert_eq!(std::fs::read(&path).expect("file"), before);
+        assert!(legacy_backup.exists());
+        block
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write");
+        assert!(legacy_backup.exists());
+        let text = std::fs::read_to_string(&path).expect("file");
+        assert!(text.contains("latchet[aaaaaaaa]"), "{text}");
+        assert!(!text.contains("# latchet: "), "{text}");
+        block.remove().expect("remove");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "nameserver 10.0.0.1\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resolver file rewritten after a crash (by DHCP, an administrator)
+    /// is newer than the backup the killed run kept: the cleanup keeps it and
+    /// drops the backup, and the next write starts from it.
+    #[test]
+    fn a_resolver_file_rewritten_after_a_crash_is_not_restored_over() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::fs::write(&path, "nameserver 10.0.0.1\n").expect("file");
+        let block = ResolvBlock::new(&path).with_instance("aaaaaaaa");
+        block
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write");
+        assert!(block.backup_path().exists());
+        // Killed here; DHCP writes the file anew.
+        std::fs::write(&path, "nameserver 10.0.0.2\n").expect("dhcp");
+        assert!(!block.remove().expect("stale backup"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "nameserver 10.0.0.2\n"
+        );
+        assert!(!block.backup_path().exists());
+
+        // The same with the next start writing before any cleanup ran.
+        block
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write");
+        std::fs::write(&path, "nameserver 10.0.0.3\n").expect("dhcp");
+        block
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write again");
+        block.remove().expect("remove");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "nameserver 10.0.0.3\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cleanup of one daemon does not touch a file another daemon on the
+    /// host has its block in.
+    #[test]
+    fn a_resolver_file_of_another_daemon_is_not_restored_over() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::fs::write(&path, "nameserver 10.0.0.1\n").expect("file");
+        let mine = ResolvBlock::new(&path).with_instance("aaaaaaaa");
+        mine.write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write");
+        // Killed; the file is rewritten, and another daemon takes it.
+        std::fs::write(&path, "nameserver 10.0.0.2\n").expect("dhcp");
+        let theirs = ResolvBlock::new(&path).with_instance("bbbbbbbb");
+        theirs
+            .write(Ipv4Addr::new(198, 19, 255, 53), &resolver_domains())
+            .expect("theirs");
+        let by_them = std::fs::read(&path).expect("file");
+        assert!(!mine.remove().expect("not ours"));
+        assert_eq!(std::fs::read(&path).expect("file"), by_them);
+        assert!(!mine.backup_path().exists());
+        assert!(theirs.backup_path().exists());
+        theirs.remove().expect("theirs stops");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "nameserver 10.0.0.2\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hosts_block_puts_the_full_name_first_on_its_address() {
+        let pinned = Ipv4Addr::new(100, 127, 70, 9);
+        let other = Ipv4Addr::new(100, 127, 64, 1);
+        let text = block(
+            "",
+            &[
+                entry(pinned, "web1.latchet.internal"),
+                entry(pinned, "web1"),
+                entry(other, "api.latchet.internal"),
+                entry(pinned, "web1.latchet.internal"),
+            ],
+        );
+        let lines: Vec<&str> = text.lines().skip(1).take(3).collect();
+        assert_eq!(
+            lines,
+            [
+                "100.127.64.1\tapi.latchet.internal",
+                "100.127.70.9\tweb1.latchet.internal",
+                "100.127.70.9\tweb1",
+            ]
+        );
+    }
+
     #[test]
     fn hosts_block_replaces_a_previous_block() {
         let dir = temp_dir();
@@ -2202,6 +3377,42 @@ mod tests {
         assert!(written.contains("127.0.0.1 localhost"));
         assert!(written.contains("100.64.0.5\tdb.latchet.internal"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_without_its_end_line_does_not_take_the_lines_after_it() {
+        let dir = temp_dir();
+        let path = dir.join("hosts");
+        let cut = format!(
+            "127.0.0.1 localhost\n{HOSTS_BEGIN}\n100.64.0.9\tstale.latchet.internal\n\n# mine\n10.0.0.7 printer\n"
+        );
+        std::fs::write(&path, cut).expect("hosts file");
+        HostsBlock::new(&path)
+            .write(&[entry(Ipv4Addr::new(100, 64, 0, 5), "db.latchet.internal")])
+            .expect("write");
+        let written = std::fs::read_to_string(&path).expect("read");
+        assert!(!written.contains("stale.latchet.internal"), "{written}");
+        assert!(written.contains("# mine\n10.0.0.7 printer"), "{written}");
+        assert!(written.contains("100.64.0.5\tdb.latchet.internal"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resolver_block_without_its_end_line_keeps_the_original_nameservers() {
+        let text = format!(
+            "{}\nnameserver 100.127.255.53\nsearch latchet.internal\nnameserver 192.0.2.1\n",
+            mark("", RESOLV_BEGIN_TEXT)
+        );
+        assert_eq!(strip_resolver_managed(&text, ""), "nameserver 192.0.2.1\n");
+    }
+
+    #[test]
+    fn a_resolver_block_without_search_does_not_take_the_next_nameserver() {
+        let text = format!(
+            "{}\nnameserver 100.127.255.53\nnameserver 192.0.2.1\n",
+            mark("", RESOLV_BEGIN_TEXT)
+        );
+        assert_eq!(strip_resolver_managed(&text, ""), "nameserver 192.0.2.1\n");
     }
 
     #[test]
@@ -2384,6 +3595,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn resolver_domains() -> Domains {
+        Domains {
+            search: vec![String::from("latchet.internal")],
+            route: vec![String::from("latchet.internal")],
+        }
+    }
+
+    /// A resolver file that cannot be written, or that is a link into
+    /// another program's runtime directory, is left alone: no error, nothing
+    /// written, and the reason is kept for the user.
+    #[test]
+    fn a_resolver_file_that_cannot_be_used_is_left_alone_and_explained() {
+        let dir = temp_dir();
+        // A path below a regular file can be neither read nor written.
+        let file = dir.join("plain");
+        std::fs::write(&file, "x").expect("file");
+        let blocked = ResolvBlock::new(file.join("resolv.conf"));
+        assert!(!blocked
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("not an error"));
+        let conflict = blocked.conflict().expect("a conflict");
+        assert!(conflict.place.contains("resolv.conf"), "{conflict:?}");
+        assert!(!conflict.place.contains("os error"), "{conflict:?}");
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("resolv.conf");
+            std::os::unix::fs::symlink("/run/latchet-test-managed/stub-resolv.conf", &link)
+                .expect("symlink");
+            let managed = ResolvBlock::new(&link);
+            assert!(!managed
+                .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+                .expect("not an error"));
+            let conflict = managed.conflict().expect("a conflict");
+            assert!(
+                conflict.place.contains("/run/latchet-test-managed"),
+                "{conflict:?}"
+            );
+            assert!(!dir.join("resolv.conf.latchet.bak").exists());
+        }
+
+        // A normal file is used and leaves no conflict behind.
+        let plain = dir.join("normal.conf");
+        std::fs::write(&plain, "nameserver 10.0.0.1\n").expect("file");
+        let used = ResolvBlock::new(&plain);
+        assert!(used
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write"));
+        assert!(used.conflict().is_none());
+        used.remove().expect("remove");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backup left by a crashed run, with the resolver file since turned
+    /// into a link to another program's file: the backup is dropped and the
+    /// other program's file is not written.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_backup_is_not_restored_through_a_link_to_another_program() {
+        let dir = temp_dir();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("/run/latchet-test-managed/stub-resolv.conf", &link)
+            .expect("symlink");
+        let block = ResolvBlock::new(&link);
+        std::fs::write(block.backup_path(), "nameserver 10.0.0.1\n").expect("backup");
+        assert!(!block.remove().expect("remove"));
+        assert!(!block.backup_path().exists());
+        assert!(!Path::new("/run/latchet-test-managed/stub-resolv.conf").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only lines outside the block that give one of our names another
+    /// address are claims, with their numbers.
+    #[test]
+    fn hosts_claims_name_the_foreign_lines_outside_the_block() {
+        let path = temp_dir().join("hosts");
+        std::fs::write(
+            &path,
+            "127.0.0.1 localhost\n10.9.9.9 db other # note\n10.9.9.8 DB.latchet.internal\n10.1.1.1 unrelated\n",
+        )
+        .expect("hosts");
+        let hosts = HostsBlock::new(&path);
+        let ours = vec![
+            entry([100, 127, 4, 4], "db"),
+            entry([100, 127, 4, 4], "db.latchet.internal"),
+            entry([100, 127, 4, 5], "same"),
+        ];
+        hosts.write(&ours).expect("write");
+        let claims = hosts.claims(&ours).expect("claims");
+        let found: Vec<(usize, &str)> = claims
+            .iter()
+            .map(|claim| (claim.line, claim.name.as_str()))
+            .collect();
+        assert_eq!(found, vec![(2, "db"), (3, "db.latchet.internal")]);
+        // Our own block is never a claim against itself.
+        assert!(claims
+            .iter()
+            .all(|claim| claim.address != IpAddr::from([100, 127, 4, 4])));
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    /// The block of another daemon on the machine is not a foreign line, and
+    /// the daemon that comes second can tell the names are shared.
+    #[test]
+    fn another_daemons_block_is_not_a_claim() {
+        let path = temp_dir().join("hosts");
+        std::fs::write(&path, "127.0.0.1 localhost\n").expect("hosts");
+        let first = HostsBlock::new(&path).with_instance("aaaa1111");
+        let second = HostsBlock::new(&path).with_instance("bbbb2222");
+        first
+            .write(&[entry([198, 19, 0, 2], "db.latchet.internal")])
+            .expect("first");
+        let ours = vec![entry([100, 127, 0, 2], "db.latchet.internal")];
+        second.write(&ours).expect("second");
+        assert!(second.claims(&ours).expect("claims").is_empty());
+        assert!(second.shares_names_with_other_instance(&ours));
+        assert!(first.shares_names_with_other_instance(&ours));
+        // A line outside any block is still a claim.
+        let mut text = std::fs::read_to_string(&path).expect("read");
+        text.push_str("10.9.9.9 db.latchet.internal\n");
+        std::fs::write(&path, text).expect("write");
+        let claims = second.claims(&ours).expect("claims");
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].address, IpAddr::from([10, 9, 9, 9]));
+        // Removing one block leaves the other.
+        first.remove().expect("remove");
+        assert!(!second.shares_names_with_other_instance(&ours));
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
     #[test]
     fn route_plan_masks_the_network_address() {
         let plan = RoutePlan::new(Ipv4Addr::new(100, 64, 0, 5), 10, "latchet0").expect("plan");
@@ -2394,18 +3735,20 @@ mod tests {
         assert!(RoutePlan::new(OVERLAY, PREFIX_LEN, "").is_err());
     }
 
-    /// The bridge routes only the relay hop addresses by itself, not the whole
-    /// shared 100.64.0.0/10 range.
+    /// The bridge routes exactly its local block, one route for all of it.
     #[test]
-    fn the_relay_hop_route_stays_inside_the_reserved_block() {
-        let plan = RoutePlan::relay_hops("latchet0").expect("plan");
-        assert_eq!(plan.cidr(), "100.127.0.0/24");
+    fn the_block_route_covers_the_whole_block_and_nothing_else() {
+        for block in LocalBlock::candidates() {
+            let plan = RoutePlan::block(block, "latchet0").expect("plan");
+            assert_eq!(plan.cidr(), block.to_string());
+        }
+        let plan = RoutePlan::block(test_block(), "latchet0").expect("plan");
         assert_eq!(
             plan.command_for(RouteTool::Ip, true).1,
             strings(&[
                 "route",
                 "replace",
-                "100.127.0.0/24",
+                "100.127.0.0/16",
                 "dev",
                 "latchet0",
                 "metric",
@@ -2414,23 +3757,8 @@ mod tests {
         );
     }
 
-    /// Peers come and go with the network map: their host routes follow, and a
-    /// route that stays is not touched again.
-    /// Status names the range the server allocates from; before registration
-    /// it names only this node's address.
-    #[test]
-    fn status_shows_the_reported_overlay_range() {
-        let custom = latchet_proto::ip::Ipv4Cidr::parse("10.235.0.0/24").expect("cidr");
-        assert_eq!(
-            overlay_range_text(Some(custom), Ipv4Addr::new(10, 235, 0, 3)),
-            "10.235.0.0/24"
-        );
-        assert_eq!(
-            overlay_range_text(None, Ipv4Addr::new(10, 235, 0, 3)),
-            "10.235.0.3/32"
-        );
-    }
-
+    /// Route targets come and go with the network map: their routes follow,
+    /// and a route that stays is not touched again.
     #[test]
     fn peer_host_routes_follow_the_map() {
         let runner = FakeRunner::default();
@@ -2469,6 +3797,46 @@ mod tests {
         assert_eq!(left, ["10.235.0.3/32", "10.235.0.4/32"]);
     }
 
+    /// netsh routes exist for the running system only, carry the metric on
+    /// the add, and the delete names the same prefix and interface.
+    #[test]
+    fn netsh_route_plans_are_for_the_running_system_only() {
+        let plan = RoutePlan::new(Ipv4Addr::new(100, 64, 0, 9), 32, "latchet0").expect("plan");
+        let (program, add) = plan.command_for(RouteTool::Netsh, true);
+        assert!(program.ends_with("netsh.exe"));
+        assert_eq!(
+            add,
+            strings(&[
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                "prefix=100.64.0.9/32",
+                "interface=latchet0",
+                "metric=1024",
+                "store=active",
+            ])
+        );
+        let (_, delete) = plan.command_for(RouteTool::Netsh, false);
+        assert_eq!(
+            delete,
+            strings(&[
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                "prefix=100.64.0.9/32",
+                "interface=latchet0",
+                "store=active",
+            ])
+        );
+        let v6 = RoutePlan::new_v6("fd81:a0f3:8d5a:1::".parse().expect("v6"), 64, "latchet0")
+            .expect("plan");
+        let (_, add6) = v6.command_for(RouteTool::Netsh, true);
+        assert_eq!(add6[1], "ipv6");
+        assert_eq!(add6[4], "prefix=fd81:a0f3:8d5a:1::/64");
+    }
+
     /// macOS has no metric and no replace: a peer is a host route and a range
     /// a network route, both bound to the utun device, and the delete names
     /// the same route as the add.
@@ -2487,13 +3855,10 @@ mod tests {
             line(&peer, false),
             "route -n delete -inet -host 10.235.0.2 -interface utun5"
         );
-        let hops = RoutePlan::relay_hops("utun5").expect("plan");
+        let block = RoutePlan::block(test_block(), "utun5").expect("plan");
         assert_eq!(
-            line(&hops, true),
-            format!(
-                "route -n add -inet -net {} -interface utun5",
-                latchet_proto::naming::RELAY_ROUTE_IPV4_CIDR
-            )
+            line(&block, true),
+            "route -n add -inet -net 100.127.0.0/16 -interface utun5"
         );
         let mapped = RoutePlan::new_v6(HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX, "utun5")
             .expect("plan");
@@ -2551,6 +3916,300 @@ mod tests {
     }
 
     #[test]
+    fn a_block_route_is_added_with_its_rule() {
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0").expect("plan");
+        let runner = FakeRunner::default();
+        plan.add_with(RouteTool::Ip, &runner).expect("add");
+        let lines: Vec<String> = runner
+            .calls()
+            .into_iter()
+            .map(|(program, args)| format!("{program} {}", args.join(" ")))
+            .collect();
+        assert_eq!(
+            lines[0],
+            "ip rule del to 100.127.0.0/16 lookup main pref 5200"
+        );
+        assert!(lines.contains(&String::from(
+            "ip rule add to 100.127.0.0/16 lookup main pref 5200"
+        )));
+        assert!(lines
+            .last()
+            .expect("call")
+            .starts_with("ip route replace 100.127.0.0/16 dev latchet0"));
+        assert!(RoutePlan::new(OVERLAY, PREFIX_LEN, "latchet0")
+            .expect("plan")
+            .rule_command(RouteTool::Ip, true)
+            .is_none());
+        assert!(plan.rule_command(RouteTool::Bsd, true).is_none());
+    }
+
+    /// Answers `ip rule del` like the kernel: the rules in `present` exist
+    /// once, every other deletion finds nothing. `routes` are the destinations
+    /// the main table has a route for; `denial` is what a failing deletion says.
+    struct RuleTable {
+        present: Mutex<Vec<String>>,
+        routes: Vec<String>,
+        permitted: bool,
+        denial: &'static str,
+    }
+
+    impl RuleTable {
+        fn new(present: Vec<String>, permitted: bool) -> Self {
+            Self {
+                present: Mutex::new(present),
+                routes: Vec::new(),
+                permitted,
+                denial: "RTNETLINK answers: Operation not permitted",
+            }
+        }
+    }
+
+    impl CommandRunner for RuleTable {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let line = format!("{program} {}", args.join(" "));
+            if let Some(cidr) = line
+                .strip_prefix("ip route show exact ")
+                .or_else(|| line.strip_prefix("ip -6 route show exact "))
+            {
+                return Ok(CommandOutput {
+                    success: true,
+                    stdout: if self.routes.iter().any(|route| route == cidr) {
+                        format!("{cidr} dev latchet1 scope link\n")
+                    } else {
+                        String::new()
+                    },
+                    stderr: String::new(),
+                });
+            }
+            let mut present = self.present.lock().expect("runner lock");
+            let (success, stderr) = if !self.permitted {
+                (false, self.denial)
+            } else if let Some(at) = present.iter().position(|rule| *rule == line) {
+                present.remove(at);
+                (true, "")
+            } else {
+                (false, "RTNETLINK answers: No such file or directory")
+            };
+            Ok(CommandOutput {
+                success,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            })
+        }
+    }
+
+    /// A killed run's rule is removed by the next start even when that start
+    /// has another block, and a similar rule of someone else stays.
+    #[test]
+    fn a_killed_runs_bypass_rule_is_removed_at_the_next_start() {
+        let dir = temp_dir();
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0")
+            .expect("plan")
+            .with_rule_record(Some(&dir));
+        let ours = "ip rule del to 100.127.0.0/16 lookup main pref 5200";
+        let table = RuleTable::new(
+            vec![
+                ours.to_owned(),
+                "ip rule del to 100.127.0.0/16 lookup main pref 5300".to_owned(),
+                "ip rule del to 198.19.0.0/16 lookup main pref 5200".to_owned(),
+            ],
+            true,
+        );
+        plan.add_with(RouteTool::Ip, &FakeRunner::default())
+            .expect("add");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RULE_RECORD_FILE)).expect("record"),
+            "100.127.0.0/16\n"
+        );
+        // The run is killed here: the record stays. The next start removes it.
+        remove_recorded_rules_with(RouteTool::Ip, &dir, &table);
+        let left = table.present.lock().expect("runner lock").clone();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(!left.iter().any(|rule| rule == ours));
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+    }
+
+    #[test]
+    fn a_clean_removal_forgets_the_rule_and_a_denied_one_is_kept() {
+        let dir = temp_dir();
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0")
+            .expect("plan")
+            .with_rule_record(Some(&dir));
+        plan.add_with(RouteTool::Ip, &FakeRunner::default())
+            .expect("add");
+        let denied = RuleTable::new(Vec::new(), false);
+        remove_recorded_rules_with(RouteTool::Ip, &dir, &denied);
+        assert!(
+            dir.join(RULE_RECORD_FILE).exists(),
+            "kept for a start that may"
+        );
+        plan.remove_with(RouteTool::Ip, &FakeRunner::default())
+            .expect("remove");
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+    }
+
+    /// A failure that is not "no such rule" keeps the note, whatever words the
+    /// tool used for it: a translated or unusual message must not make the
+    /// rule unreachable for a start that has the rights.
+    #[test]
+    fn only_a_missing_rule_forgets_the_note() {
+        for (denial, kept) in [
+            ("RTNETLINK answers: Operation not permitted", true),
+            ("RTNETLINK answers: Operation nicht erlaubt", true),
+            ("Permission denied", true),
+            ("RTNETLINK answers: No such file or directory", false),
+        ] {
+            let dir = temp_dir();
+            std::fs::write(dir.join(RULE_RECORD_FILE), "100.127.0.0/16\n").expect("record");
+            let mut table = RuleTable::new(Vec::new(), false);
+            table.denial = denial;
+            remove_recorded_rules_with(RouteTool::Ip, &dir, &table);
+            assert_eq!(dir.join(RULE_RECORD_FILE).exists(), kept, "{denial}");
+        }
+    }
+
+    /// The rule of a block that a live device routes belongs to that device's
+    /// node, not to the killed run the note is from.
+    #[test]
+    fn a_rule_of_a_block_another_node_routes_is_not_removed() {
+        let dir = temp_dir();
+        std::fs::write(
+            dir.join(RULE_RECORD_FILE),
+            "100.127.0.0/16\nfd81:a0f3:8d5a::/64\n198.19.0.0/16\n",
+        )
+        .expect("record");
+        let theirs = "ip rule del to 100.127.0.0/16 lookup main pref 5200";
+        let theirs6 = "ip -6 rule del to fd81:a0f3:8d5a::/64 lookup main pref 5200";
+        let stale = "ip rule del to 198.19.0.0/16 lookup main pref 5200";
+        let mut table = RuleTable::new(
+            vec![theirs.to_owned(), theirs6.to_owned(), stale.to_owned()],
+            true,
+        );
+        table.routes = vec![
+            String::from("100.127.0.0/16"),
+            String::from("fd81:a0f3:8d5a::/64"),
+        ];
+        remove_recorded_rules_with(RouteTool::Ip, &dir, &table);
+        let left = table.present.lock().expect("runner lock").clone();
+        assert!(left.contains(&theirs.to_owned()), "{left:?}");
+        assert!(!left.contains(&stale.to_owned()), "{left:?}");
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+    }
+
+    /// A route that cannot be added takes back the note and the rule this
+    /// call wrote, so the next start does not delete a rule that a node using
+    /// the block by then owns.
+    #[test]
+    fn a_failed_route_add_takes_back_its_rule_and_note() {
+        let dir = temp_dir();
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0")
+            .expect("plan")
+            .with_rule_record(Some(&dir));
+        let calls = FailingRoute::default();
+        let error = plan
+            .add_with(RouteTool::Ip, &calls)
+            .expect_err("route fails");
+        assert!(error.to_string().contains("route"), "{error}");
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+        let seen = calls.calls.lock().expect("runner lock").clone();
+        let adds = seen.iter().filter(|l| l.starts_with("ip rule add")).count();
+        // One deletion before the add, one after the failure.
+        let dels = seen.iter().filter(|l| l.starts_with("ip rule del")).count();
+        assert_eq!(adds, 1, "{seen:?}");
+        assert!(dels >= 2, "{seen:?}");
+        assert!(seen.last().expect("call").starts_with("ip rule del"));
+    }
+
+    /// The same when another table shadows the route and the rule that would
+    /// keep it first could not be added: nothing of this call is left, and no
+    /// rule is deleted that this call did not add.
+    #[test]
+    fn a_shadowed_block_leaves_no_note() {
+        let dir = temp_dir();
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0")
+            .expect("plan")
+            .with_rule_record(Some(&dir));
+        let runner = NoRuleRunner {
+            selected: "100.127.0.1 dev tailscale0",
+            calls: Mutex::default(),
+        };
+        let error = plan.add_with(RouteTool::Ip, &runner).expect_err("shadowed");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+    }
+
+    /// Everything succeeds except `ip route replace`.
+    #[derive(Default)]
+    struct FailingRoute {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for FailingRoute {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let line = format!("{program} {}", args.join(" "));
+            let success = !line.contains("route replace");
+            self.calls.lock().expect("runner lock").push(line);
+            Ok(CommandOutput {
+                success,
+                stdout: String::new(),
+                stderr: String::from("RTNETLINK answers: Device or resource busy"),
+            })
+        }
+    }
+
+    /// Rule additions fail; `ip route get` answers with `selected`.
+    struct NoRuleRunner {
+        selected: &'static str,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for NoRuleRunner {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let line = format!("{program} {}", args.join(" "));
+            let stdout = if line.contains("route get") {
+                self.selected.to_owned()
+            } else {
+                String::new()
+            };
+            let success = !line.contains("rule ");
+            self.calls.lock().expect("runner lock").push(line);
+            Ok(CommandOutput {
+                success,
+                stdout,
+                stderr: String::from("denied"),
+            })
+        }
+    }
+
+    #[test]
+    fn a_shadowed_block_route_is_an_error_when_its_rule_cannot_be_added() {
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0").expect("plan");
+        let shadowed = NoRuleRunner {
+            selected: "100.127.0.0 dev tailscale0 table 52",
+            calls: Mutex::default(),
+        };
+        let error = plan
+            .add_with(RouteTool::Ip, &shadowed)
+            .expect_err("a shadowed route must fail");
+        assert!(error.to_string().contains("shadows"), "{error}");
+        let calls = shadowed.calls.lock().expect("runner lock");
+        assert!(calls.last().expect("call").starts_with("ip route del"));
+
+        let clear = NoRuleRunner {
+            selected: "local 100.127.0.0 dev latchet0 src 100.127.0.1",
+            calls: Mutex::default(),
+        };
+        plan.add_with(RouteTool::Ip, &clear)
+            .expect("an unshadowed route works without the rule");
+    }
+
+    #[test]
     fn route_plan_adds_and_removes_through_the_runner() {
         let plan = RoutePlan::new(OVERLAY, PREFIX_LEN, "latchet0").expect("plan");
         let runner = FakeRunner::default();
@@ -2564,7 +4223,7 @@ mod tests {
             strings(&[
                 "route",
                 "replace",
-                "10.233.0.0/24",
+                "100.127.0.0/16",
                 "dev",
                 "latchet0",
                 "metric",
@@ -2576,7 +4235,7 @@ mod tests {
             strings(&[
                 "route",
                 "del",
-                "10.233.0.0/24",
+                "100.127.0.0/16",
                 "dev",
                 "latchet0",
                 "metric",
@@ -2925,6 +4584,59 @@ mod tests {
         (client_seq + 1, peer_next)
     }
 
+    /// A device that refuses its IPv6 address leaves the bridge without IPv6,
+    /// so the names and the leak check do not count on an address the device
+    /// does not have.
+    #[tokio::test]
+    async fn a_device_that_refuses_ipv6_leaves_the_bridge_without_it() {
+        let net6: Ipv6Addr = "fd88:833a:6602::".parse().expect("prefix");
+        let own6: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128"
+            .parse()
+            .expect("address");
+        for refused in [true, false] {
+            let dir = temp_dir();
+            let hosts_path = dir.join("hosts");
+            std::fs::write(&hosts_path, "").expect("hosts file");
+            let runner = Arc::new(FakeRunner::default());
+            *runner.failing.lock().expect("runner lock") = refused;
+            let mut options = TunOptions::new(test_block());
+            options.hosts_path = hosts_path;
+            options.address_v6 = Some(own6);
+            options.overlay_v6 = Some((net6, OVERLAY_V6_PREFIX));
+            give_device_ipv6(runner.as_ref(), "test0", &mut options, None);
+            *runner.failing.lock().expect("runner lock") = false;
+            let (io, _app) = packet_pair();
+            let (network, ..) = fake_network();
+            let bridge = start_with_io(io, String::from("test0"), options, network, runner)
+                .await
+                .expect("bridge");
+            assert_eq!(bridge.has_ipv6(), !refused, "refused: {refused}");
+            bridge.shutdown().await.expect("shutdown");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A second daemon whose reserved IPv6 range another device routes runs
+    /// IPv4 only and does not touch the device's IPv6.
+    #[test]
+    fn a_reserved_ipv6_range_routed_by_another_device_leaves_ipv6_off() {
+        let runner = FakeRunner::default();
+        let mut options = TunOptions::new(test_block());
+        options.address_v6 = Some("fd88:833a:6602::1".parse().expect("address"));
+        options.overlay_v6 = Some((
+            "fd88:833a:6602::".parse().expect("prefix"),
+            OVERLAY_V6_PREFIX,
+        ));
+        give_device_ipv6(
+            &runner,
+            "latchet1",
+            &mut options,
+            Some(String::from("latchet0")),
+        );
+        assert_eq!((options.address_v6, options.overlay_v6), (None, None));
+        assert!(runner.calls().is_empty());
+    }
+
     struct TestBridge {
         bridge: TunBridge,
         app: PacketSide,
@@ -2944,7 +4656,7 @@ mod tests {
         let (io, app) = packet_pair();
         let (network, dials, targets, udp) = fake_network();
         let runner = Arc::new(FakeRunner::default());
-        let mut options = TunOptions::new(LOCAL_APP, OVERLAY, PREFIX_LEN);
+        let mut options = TunOptions::new(test_block());
         options.hosts_path = hosts_path.clone();
         let bridge = start_with_io(
             io,
@@ -2969,18 +4681,24 @@ mod tests {
     }
 
     impl TestBridge {
-        fn finish(self) {
-            self.bridge.shutdown().expect("shutdown");
+        async fn finish(self) {
+            self.bridge.shutdown().await.expect("shutdown");
             let written = std::fs::read_to_string(&self.hosts_path).expect("hosts file");
             assert!(
                 !written.contains(HOSTS_BEGIN),
                 "the managed block must be gone"
             );
             assert!(written.contains("127.0.0.1 localhost"));
-            let calls = self.runner.calls();
+            // The rules that keep the route first are checked on their own.
+            let calls: Vec<_> = self
+                .runner
+                .calls()
+                .into_iter()
+                .filter(|(_, args)| !args.iter().any(|word| word == "rule"))
+                .collect();
             assert_eq!(calls.len(), 2, "expected the route to be added and removed");
             // The host's own route tool; both forms are checked one by one above.
-            let removal = RoutePlan::relay_hops("test0")
+            let removal = RoutePlan::block(test_block(), "test0")
                 .expect("plan")
                 .remove_command();
             assert_eq!(calls[1], removal);
@@ -3019,7 +4737,7 @@ mod tests {
         let reply = test.app.expect_tcp(|info| info.payload == b"pong").await;
         assert_eq!(reply.src_port, 8000);
         assert_eq!(reply.dst_port, 20_000);
-        test.finish();
+        test.finish().await;
     }
 
     /// A packet the kernel routes into the device for a route's target is a
@@ -3057,7 +4775,7 @@ mod tests {
             .expect("the peer did not receive the payload")
             .expect("the peer read failed");
         assert_eq!(&buffer[..read], b"ping");
-        test.finish();
+        test.finish().await;
     }
 
     #[tokio::test]
@@ -3074,7 +4792,7 @@ mod tests {
             .expect_tcp(|info| info.control == TcpControl::Rst)
             .await;
         assert_eq!(reset.dst_port, 20_000);
-        test.finish();
+        test.finish().await;
     }
 
     #[tokio::test]
@@ -3103,15 +4821,15 @@ mod tests {
         assert_eq!(reply.payload, b"pong");
         assert_eq!(reply.src_port, 9_000);
         assert_eq!(reply.dst_port, 5_000);
-        test.finish();
+        test.finish().await;
     }
 
     #[test]
     fn options_default_to_the_overlay_addressing_and_the_system_hosts_file() {
-        let options = TunOptions::new(LOCAL_APP, Ipv4Addr::new(100, 64, 0, 0), 10);
+        let options = TunOptions::new(test_block());
         assert_eq!(options.device_name, "latchet0");
         assert_eq!(options.mtu, 1280);
-        assert_eq!(options.hosts_path, PathBuf::from("/etc/hosts"));
+        assert_eq!(options.hosts_path, crate::sys::tun::default_hosts_path());
     }
 
     /// The whole bridge over a real TUN device: the kernel routes overlay
@@ -3139,7 +4857,7 @@ mod tests {
                     });
                 }
             });
-            let mut options = TunOptions::new(LOCAL_APP, OVERLAY, PREFIX_LEN);
+            let mut options = TunOptions::new(test_block());
             options.hosts_path = hosts_path.clone();
             let bridge = match TunBridge::start(options, network).await {
                 Ok(bridge) => bridge,
@@ -3154,11 +4872,18 @@ mod tests {
                 }
             };
             eprintln!("TUN bridge probe using interface {}", bridge.device_name());
-            bridge
-                .update_hosts(&[(IpAddr::V4(LOCAL_APP), String::from("self.latchet.internal"))])
+            // The block route already sends the pinned peer address into the
+            // device; the device itself only has a host address.
+            crate::tun_names::lock_files(&bridge.name_files())
+                .write(&crate::tun_names::NameSet {
+                    block: Some(test_block()),
+                    hosts: vec![(IpAddr::V4(LOCAL_APP), String::from("self.latchet.internal"))],
+                    domains: Domains::default(),
+                    ..Default::default()
+                })
                 .expect("hosts block");
             let hosts = std::fs::read_to_string(&hosts_path).expect("hosts file");
-            assert!(hosts.contains("10.233.0.1\tself.latchet.internal"));
+            assert!(hosts.contains("100.127.1.1\tself.latchet.internal"));
 
             let payload: Vec<u8> = (0..16 * 1024).map(|index| (index % 251) as u8).collect();
             let expected = payload.clone();
@@ -3172,7 +4897,7 @@ mod tests {
             .expect("the TUN exchange failed");
             assert_eq!(exchanged, expected);
 
-            bridge.shutdown().expect("shutdown");
+            bridge.shutdown().await.expect("shutdown");
             let after = std::fs::read_to_string(&hosts_path).expect("hosts file");
             assert!(!after.contains(HOSTS_BEGIN));
             echo.abort();
@@ -3210,103 +4935,9 @@ mod tests {
         Ok(received)
     }
 
-    fn hosts_map() -> Netmap {
-        use latchet_proto::identity::{NetworkId, NodeName};
-        use latchet_proto::names::{NameEntry, NameTarget};
-        use latchet_proto::netmap::{Network, Peer, RelayTicket, SelfNode};
-        let key = |byte: u8| NodeId::from_bytes([byte; 32]);
-        let peer = |byte: u8, name: &str, ip: [u8; 4], online: bool| Peer {
-            key: key(byte),
-            name: NodeName::parse(name).expect("name"),
-            ip: Ipv4Addr::from(ip),
-            ip6: None,
-            tags: Vec::new(),
-            online,
-            paused: false,
-            endpoints: Vec::new(),
-            home_relay: None,
-            services: Vec::new(),
-            allow_in: latchet_proto::policy::AllowList::empty(),
-            allow_out: latchet_proto::policy::AllowList::empty(),
-            lock: None,
-            offers: Default::default(),
-        };
-        Netmap {
-            version: 1,
-            network: Network {
-                id: NetworkId::from_bytes([7; 16]),
-                suffix: String::from("latchet.internal"),
-            },
-            self_node: SelfNode {
-                key: key(1),
-                name: NodeName::parse("me").expect("name"),
-                ip: Ipv4Addr::new(100, 64, 0, 1),
-                ip6: None,
-                tags: Vec::new(),
-                expires_at: None,
-                routes_out: None,
-                routes_in: None,
-            },
-            peers: vec![
-                peer(2, "db1", [100, 64, 0, 2], false),
-                peer(3, "db2", [100, 64, 0, 3], true),
-            ],
-            relays: Vec::new(),
-            relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
-            endpoints: Vec::new(),
-            server_time: 0,
-            server_key_next: None,
-            lock_policy: None,
-            names: Some(vec![
-                NameEntry {
-                    name: String::from("*.dev.example.com"),
-                    targets: vec![NameTarget::Node { key: key(3) }],
-                },
-                NameEntry {
-                    name: String::from("db.example.com"),
-                    targets: vec![
-                        NameTarget::Node { key: key(2) },
-                        NameTarget::Node { key: key(3) },
-                    ],
-                },
-            ]),
-            multihop_offers: None,
-        }
-    }
-
-    /// Without a resolver the hosts file has to carry everything it can: the
-    /// short and the full node names, and the exact custom names pointing at an
-    /// online target; a wildcard cannot be written and is left out.
-    #[test]
-    fn the_hosts_block_carries_short_names_and_exact_custom_names() {
-        let mut map = hosts_map();
-        let v6_self: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128".parse().unwrap();
-        let v6_peer: Ipv6Addr = "fd88:833a:6602:ed53:8f7b:d3f9:387f:220e".parse().unwrap();
-        map.self_node.ip6 = Some(v6_self);
-        map.peers[1].ip6 = Some(v6_peer);
-        let entries = hosts_entries(&map);
-        let has = |address: [u8; 4], name: &str| {
-            entries.contains(&(IpAddr::V4(Ipv4Addr::from(address)), name.to_owned()))
-        };
-        assert!(has([100, 64, 0, 1], "me.latchet.internal"));
-        assert!(has([100, 64, 0, 1], "me"));
-        assert!(has([100, 64, 0, 2], "db1.latchet.internal"));
-        assert!(has([100, 64, 0, 3], "db2"));
-        // The first target is offline, so the online one is used.
-        assert!(has([100, 64, 0, 3], "db.example.com"));
-        // IPv6 addresses are written alongside IPv4 for nodes and exact custom names.
-        assert!(entries.contains(&(IpAddr::V6(v6_self), String::from("me.latchet.internal"))));
-        assert!(entries.contains(&(IpAddr::V6(v6_peer), String::from("db2.latchet.internal"))));
-        assert!(entries.contains(&(IpAddr::V6(v6_peer), String::from("db.example.com"))));
-        assert!(!entries.iter().any(|(_, name)| name.contains('*')));
-        assert!(!entries
-            .iter()
-            .any(|(_, name)| name.ends_with("dev.example.com")));
-    }
-
     #[test]
     fn the_resolver_is_touched_only_when_asked_for() {
-        let mut options = TunOptions::new(LOCAL_APP, OVERLAY, PREFIX_LEN);
+        let mut options = TunOptions::new(test_block());
         let runner: Arc<dyn CommandRunner> = Arc::new(FakeRunner::default());
         assert!(
             Resolver::for_options(&options, "test0", Arc::clone(&runner)).is_none(),
@@ -3341,7 +4972,7 @@ options edns0
         let (io, _app) = packet_pair();
         let (network, _dials, _targets, _udp) = fake_network();
         let runner = Arc::new(FakeRunner::default());
-        let mut options = TunOptions::new(LOCAL_APP, OVERLAY, PREFIX_LEN);
+        let mut options = TunOptions::new(test_block());
         options.hosts_path = hosts_path.clone();
         options.resolv_path = resolv_path.clone();
         options.dns = true;
@@ -3360,14 +4991,16 @@ options edns0
         )
         .await
         .expect("bridge");
-        bridge
-            .update_dns(
-                &Records::empty(),
-                &Domains {
+        crate::tun_names::lock_files(&bridge.name_files())
+            .write(&crate::tun_names::NameSet {
+                block: Some(test_block()),
+                hosts: Vec::new(),
+                domains: Domains {
                     search: vec![String::from("latchet.internal")],
                     route: vec![String::from("latchet.internal")],
                 },
-            )
+                ..Default::default()
+            })
             .expect("dns update");
         assert_eq!(
             std::fs::read_to_string(&resolv_path).expect("resolver file"),
@@ -3380,7 +5013,7 @@ options edns0
                 .contains(RESOLV_BEGIN),
             "no managed block may be written when systemd-resolved is running"
         );
-        bridge.shutdown().expect("shutdown");
+        bridge.shutdown().await.expect("shutdown");
         assert_eq!(
             std::fs::read_to_string(&resolv_path).expect("resolver file"),
             original
@@ -3492,5 +5125,142 @@ options edns0
                 "nodad",
             ])
         );
+    }
+
+    /// A routing table: it keeps the routes and rules it was asked to add and
+    /// refuses to remove one it does not have, as `ip route del` does.
+    #[derive(Default)]
+    struct RouteTable {
+        entries: Mutex<Vec<String>>,
+        refused: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for RouteTable {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let action = args
+                .iter()
+                .position(|word| ["replace", "add", "del", "delete"].contains(&word.as_str()));
+            let mut success = true;
+            if let Some(at) = action {
+                let mut key: Vec<String> = args.to_vec();
+                key[at] = String::from("*");
+                // `netsh` carries the metric on add only, as a `metric=` word.
+                key.retain(|word| !word.starts_with("metric="));
+                let key = format!("{program} {}", key.join(" "));
+                let mut entries = self.entries.lock().expect("table lock");
+                if matches!(args[at].as_str(), "replace" | "add") {
+                    if !entries.contains(&key) {
+                        entries.push(key);
+                    }
+                } else if let Some(index) = entries.iter().position(|entry| *entry == key) {
+                    entries.remove(index);
+                } else {
+                    success = false;
+                    if !args.iter().any(|word| word == "rule") {
+                        self.refused.lock().expect("table lock").push(key);
+                    }
+                }
+            }
+            Ok(CommandOutput {
+                success,
+                stdout: String::new(),
+                stderr: String::from("RTNETLINK answers: No such process"),
+            })
+        }
+    }
+
+    /// The fixed IPv6 route is one of the installed routes; the cleanup must
+    /// remove it once, or the second removal fails and the whole shutdown
+    /// reports an error.
+    #[tokio::test]
+    async fn each_route_is_removed_once_with_the_ipv6_mapping() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("hosts file");
+        let (io, _app) = packet_pair();
+        let (network, _dials, _targets, _udp) = fake_network();
+        let table = Arc::new(RouteTable::default());
+        let mut options = TunOptions::new(test_block());
+        options.hosts_path = hosts_path;
+        options.overlay_v6 = Some((
+            overlay_v6_network([0xfd, 0x12, 0x34, 0x56, 0x78, 0x9a]),
+            OVERLAY_V6_PREFIX,
+        ));
+        let bridge = start_with_io(
+            io,
+            String::from("test0"),
+            options,
+            network,
+            table.clone() as Arc<dyn CommandRunner>,
+        )
+        .await
+        .expect("bridge");
+        let installed = table.entries.lock().expect("table lock").len();
+        assert!(installed >= 2, "the block route and the IPv6 route");
+        bridge
+            .shutdown()
+            .await
+            .expect("every route is removed exactly once");
+        assert!(table.refused.lock().expect("table lock").is_empty());
+        assert!(table.entries.lock().expect("table lock").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When shutdown returns, the packet loop has dropped the device: a new
+    /// device with the same name, address or fixed Wintun GUID can be created
+    /// at once.
+    #[tokio::test]
+    async fn shutdown_returns_after_the_device_is_closed() {
+        let mut test = test_bridge().await;
+        test.bridge.shutdown().await.expect("shutdown");
+        loop {
+            match test.app.from_bridge.try_recv() {
+                Ok(_) => continue,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    panic!("the packet loop still holds the device after shutdown")
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&test.dir);
+    }
+
+    /// A block route another table shadows, whose rule cannot be added, is a
+    /// taken block, so the caller can try the next one.
+    #[tokio::test]
+    async fn a_shadowed_block_route_is_reported_as_a_taken_block() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("hosts file");
+        let (io, _app) = packet_pair();
+        let (network, _dials, _targets, _udp) = fake_network();
+        let runner = Arc::new(NoRuleRunner {
+            selected: "100.127.0.0 dev tailscale0 table 52",
+            calls: Mutex::default(),
+        });
+        let mut options = TunOptions::new(test_block());
+        options.hosts_path = hosts_path;
+        let result = start_with_io(
+            io,
+            String::from("test0"),
+            options,
+            network,
+            runner as Arc<dyn CommandRunner>,
+        )
+        .await;
+        if crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
+            match result {
+                Err(BridgeStartError::BlockTaken(reason)) => {
+                    assert!(reason.contains("shadows"), "{reason}")
+                }
+                Err(other) => panic!("expected a taken block, got {other}"),
+                Ok(_) => panic!("a shadowed block route must not start"),
+            }
+        }
+        assert!(matches!(
+            block_route_failure(io::Error::other("no ip")),
+            BridgeStartError::Failed(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

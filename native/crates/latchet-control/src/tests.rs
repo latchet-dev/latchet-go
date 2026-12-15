@@ -60,6 +60,16 @@ struct TestHandler {
     parts: Arc<Mutex<u32>>,
     stale_once: Arc<Mutex<bool>>,
     map_build_gate: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+    /// Keys the handler still reports as current but whose next register it
+    /// refuses, as when a lock grant lapsed between the two checks.
+    refuse_register: Arc<Mutex<HashSet<NodeKey>>>,
+    /// Calls of `is_current_node`, which on a real server are store lookups.
+    current_checks: Arc<AtomicUsize>,
+    /// Calls of `register`, refused ones included.
+    register_calls: Arc<AtomicUsize>,
+    /// When set, `is_current_node` waits here before answering, so a test can
+    /// hold a whole burst of concurrent lookups in flight at once.
+    current_node_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl TestHandler {
@@ -85,13 +95,30 @@ impl Handler for TestHandler {
         self.pings.fetch_add(1, Ordering::Relaxed);
     }
 
+    async fn is_current_node(&self, key: NodeKey) -> bool {
+        self.current_checks.fetch_add(1, Ordering::Relaxed);
+        let gate = self.current_node_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        self.state.lock().unwrap().registered.contains(&key)
+            && !self.removed.lock().unwrap().contains_key(&key)
+    }
+
     async fn register(
         &self,
         key: NodeKey,
         params: RegisterParams,
         _peer: SocketAddr,
     ) -> Result<RegisterResult, ErrorObject> {
+        self.register_calls.fetch_add(1, Ordering::Relaxed);
         params.validate()?;
+        if let Some(code) = self.removed.lock().unwrap().get(&key) {
+            return Err(ErrorObject::from_code(*code));
+        }
+        if self.refuse_register.lock().unwrap().contains(&key) {
+            return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+        }
         {
             let mut state = self.state.lock().unwrap();
             state.registered.insert(key);
@@ -103,14 +130,14 @@ impl Handler for TestHandler {
         }
         Ok(RegisterResult {
             name: NodeName::parse("node-a").unwrap(),
-            ip: "100.64.0.5".parse().unwrap(),
             tags: vec![],
-            network: latchet_proto::control::NetworkInfo {
+            network: latchet_proto::netmap::Network {
                 id: network,
                 suffix: SUFFIX.to_owned(),
-                range: "100.64.0.0/24".parse().unwrap(),
             },
             expires_at: None,
+            notice: None,
+            control_endpoints: None,
         })
     }
 
@@ -283,12 +310,11 @@ fn make_netmap_in(version: u64, key: NodeKey, network: NetworkId) -> Netmap {
         self_node: SelfNode {
             key: NodeId::from_slice(&key).unwrap(),
             name: NodeName::parse("node-a").unwrap(),
-            ip: "100.64.0.5".parse().unwrap(),
             tags: vec![Tag::parse("svc").unwrap()],
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&network, &NodeId::from_slice(&key).unwrap()),
         },
         peers: vec![],
         relays: vec![],
@@ -538,7 +564,7 @@ impl Client {
             arch: "x86_64".to_owned(),
             version: "0.1.0".to_owned(),
             ephemeral: None,
-            protocol: 1,
+            protocol: latchet_proto::naming::PROTOCOL_VERSION,
             lock: None,
         }
     }
@@ -604,7 +630,7 @@ async fn a_register_of_another_protocol_version_says_which_side_to_upgrade() {
     // A newer node sends its own protocol number and a member this version
     // does not know; it still learns which side to upgrade.
     let mut params = serde_json::to_value(Client::register_params()).unwrap();
-    params["protocol"] = 2.into();
+    params["protocol"] = 3.into();
     params["version"] = "0.9.0".into();
     params["new_member"] = true.into();
     client.send(1, Method::Register, params).await;
@@ -1111,6 +1137,36 @@ async fn connections_above_the_unregistered_limit_are_dropped() {
 }
 
 #[tokio::test]
+async fn registered_connections_do_not_use_up_the_unregistered_limit() {
+    let config = Config {
+        max_unregistered: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let mut first = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&[31u8; 32]).unwrap(),
+    )
+    .await;
+    first.register().await;
+    // The first node stays connected and registered; its slot is free again,
+    // so another node can still join.
+    let mut second = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&[32u8; 32]).unwrap(),
+    )
+    .await;
+    second.register().await;
+    first.send(2, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        first.next().await,
+        Message::Response(Response::Ok { id: 2, .. })
+    ));
+}
+
+#[tokio::test]
 async fn a_node_cannot_hold_more_connections_than_the_limit() {
     let config = Config {
         max_connections_per_node: 1,
@@ -1183,9 +1239,321 @@ async fn registration_attempts_are_limited_per_source_address() {
             serde_json::to_value(Client::register_params()).unwrap(),
         )
         .await;
+    // The refused node is told why, so it can say so instead of retrying in
+    // silence until its start-up deadline.
+    match second.next().await {
+        Message::Response(Response::Err { id, error }) => {
+            assert_eq!(id, 1);
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!("expected rate_limited, got {}", describe(other)),
+    }
     assert!(matches!(second.next().await, Message::Closed));
     assert_eq!(server.handler.state.lock().unwrap().registered.len(), 1);
 }
+/// Registers `seed`'s key on a fresh connection and waits until the server
+/// has closed it again, so the next attempt is not refused for holding too
+/// many connections.
+async fn register_and_close(server: &TestServer, seed: [u8; 32]) {
+    let mut client = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    client.register().await;
+    let ended = server.handler.state.lock().unwrap().disconnects.len();
+    drop(client);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.handler.state.lock().unwrap().disconnects.len() == ended {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "connection never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Sends a register for `seed`'s key and returns the error it was answered with.
+async fn register_refused(server: &TestServer, seed: [u8; 32], join_secret: bool) -> ErrorCode {
+    let mut client = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    let mut params = serde_json::to_value(Client::register_params()).unwrap();
+    if join_secret {
+        params["join_secret"] = serde_json::Value::String("secret".to_owned());
+    }
+    client.send(1, Method::Register, params).await;
+    let code = match client.next().await {
+        Message::Response(Response::Err { error, .. }) => error.code,
+        other => panic!("expected a refused register, got {}", describe(other)),
+    };
+    assert!(matches!(client.next().await, Message::Closed));
+    code
+}
+
+#[tokio::test]
+async fn a_current_node_reconnects_past_the_address_budget() {
+    let config = Config {
+        registration_attempts_per_minute: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    // The first register is a join and takes the address's whole budget.
+    register_and_close(&server, [41u8; 32]).await;
+    // The same node, now current, comes back again and again.
+    for _ in 0..5 {
+        register_and_close(&server, [41u8; 32]).await;
+    }
+    // A new key from the same address is still held to the budget.
+    assert_eq!(
+        register_refused(&server, [42u8; 32], false).await,
+        ErrorCode::RateLimited
+    );
+    // So is a current node that presents a join key: that is a join.
+    assert_eq!(
+        register_refused(&server, [41u8; 32], true).await,
+        ErrorCode::RateLimited
+    );
+}
+
+#[tokio::test]
+async fn a_removed_node_is_charged_like_a_new_one() {
+    let config = Config {
+        registration_attempts_per_minute: 2,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let seed = [43u8; 32];
+    register_and_close(&server, seed).await;
+    let key = Identity::from_seed(&seed).unwrap().node_key();
+    server
+        .handler
+        .removed
+        .lock()
+        .unwrap()
+        .insert(key, ErrorCode::NodeExpired);
+    // The server's answer, not the saved identity, decides: the removed node
+    // is refused and the refusal takes the rest of the budget.
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::NodeExpired
+    );
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::RateLimited
+    );
+    assert_eq!(
+        server
+            .handler
+            .state
+            .lock()
+            .unwrap()
+            .registrations
+            .iter()
+            .filter(|registered| **registered == key)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_refused_reconnect_is_charged_after_the_fact() {
+    let config = Config {
+        registration_attempts_per_minute: 3,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let seed = [44u8; 32];
+    register_and_close(&server, seed).await;
+    let key = Identity::from_seed(&seed).unwrap().node_key();
+    server.handler.refuse_register.lock().unwrap().insert(key);
+    // Still current when the listener asks, refused by the register itself.
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::Unauthorized
+    );
+    let checks = server.handler.current_checks.load(Ordering::Relaxed);
+    let calls = server.handler.register_calls.load(Ordering::Relaxed);
+    // The refused key has lost its free reconnects: its retry is charged
+    // like a new node's (the budget's third attempt) without asking the
+    // handler whether it is current.
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        server.handler.current_checks.load(Ordering::Relaxed),
+        checks
+    );
+    assert_eq!(
+        server.handler.register_calls.load(Ordering::Relaxed),
+        calls + 1
+    );
+    // With the budget used up, the same key is refused before the handler.
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::RateLimited
+    );
+    assert_eq!(
+        server.handler.current_checks.load(Ordering::Relaxed),
+        checks
+    );
+    assert_eq!(
+        server.handler.register_calls.load(Ordering::Relaxed),
+        calls + 1
+    );
+    // And so is a new key from the address.
+    assert_eq!(
+        register_refused(&server, [45u8; 32], false).await,
+        ErrorCode::RateLimited
+    );
+}
+
+#[tokio::test]
+async fn a_refused_reconnect_cannot_retry_past_a_spent_budget() {
+    let config = Config {
+        registration_attempts_per_minute: 2,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let seed = [47u8; 32];
+    register_and_close(&server, seed).await;
+    let key = Identity::from_seed(&seed).unwrap().node_key();
+    server.handler.refuse_register.lock().unwrap().insert(key);
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::Unauthorized
+    );
+    // The refusal took the budget's second attempt, so the same key's next
+    // attempts are answered rate_limited and never reach the handler, though
+    // the handler still calls the key current.
+    let calls = server.handler.register_calls.load(Ordering::Relaxed);
+    for _ in 0..5 {
+        assert_eq!(
+            register_refused(&server, seed, false).await,
+            ErrorCode::RateLimited
+        );
+    }
+    assert_eq!(server.handler.register_calls.load(Ordering::Relaxed), calls);
+}
+
+#[tokio::test]
+async fn unknown_keys_from_one_address_cause_a_bounded_number_of_lookups() {
+    let config = Config {
+        registration_attempts_per_minute: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    // A join key is a join: the handler is not asked about it.
+    let mut joining = server.connect().await;
+    let mut params = serde_json::to_value(Client::register_params()).unwrap();
+    params["join_secret"] = serde_json::Value::String("secret".to_owned());
+    joining.send(1, Method::Register, params).await;
+    joining.next().await;
+    drop(joining);
+    assert_eq!(server.handler.current_checks.load(Ordering::Relaxed), 0);
+    let calls = server.handler.register_calls.load(Ordering::Relaxed);
+    // The address is over its budget. Keys the handler does not know are
+    // looked up until the address has used its misses, then no longer.
+    let misses = crate::limits::CURRENT_MISSES_PER_MINUTE;
+    for round in 0..misses + 10 {
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&(round + 1000).to_be_bytes());
+        assert_eq!(
+            register_refused(&server, seed, false).await,
+            ErrorCode::RateLimited
+        );
+    }
+    assert_eq!(
+        server.handler.current_checks.load(Ordering::Relaxed),
+        misses as usize
+    );
+    assert_eq!(server.handler.register_calls.load(Ordering::Relaxed), calls);
+}
+
+/// The same bound holds when the attempts arrive together instead of one
+/// after another: the address's miss budget is reserved before a lookup
+/// starts, not only counted once it resolves, so a burst cannot all pass the
+/// check before any of them finishes.
+#[tokio::test]
+async fn a_concurrent_burst_from_one_address_is_bounded() {
+    let config = Config {
+        registration_attempts_per_minute: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    // Spend the address's join budget first: every attempt below is then
+    // refused however `is_current_node` answers, so only the number of
+    // lookups in flight at once is under test.
+    register_and_close(&server, [90u8; 32]).await;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *server.handler.current_node_gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+    let misses = crate::limits::CURRENT_MISSES_PER_MINUTE;
+    let burst = misses + 10;
+    let mut tasks = Vec::with_capacity(burst as usize);
+    for round in 0..burst {
+        let addr = server.addr;
+        let server_key = server.server_key;
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&(round + 4000).to_be_bytes());
+        tasks.push(tokio::spawn(async move {
+            let mut client =
+                Client::connect_with(addr, server_key, Identity::from_seed(&seed).unwrap()).await;
+            let params = serde_json::to_value(Client::register_params()).unwrap();
+            client.send(1, Method::Register, params).await;
+            client.next().await;
+        }));
+    }
+    // Let every task reach either the gate or an immediate refusal.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.handler.current_checks.load(Ordering::Relaxed) < misses as usize
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let checks = server.handler.current_checks.load(Ordering::Relaxed);
+    assert!(
+        checks <= misses as usize,
+        "expected at most {misses} concurrent lookups, got {checks}"
+    );
+    gate.notify_waiters();
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn free_reconnects_of_one_node_are_bounded() {
+    let config = Config {
+        registration_attempts_per_minute: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let seed = [46u8; 32];
+    register_and_close(&server, seed).await;
+    for _ in 0..crate::limits::NODE_RECONNECTS_PER_MINUTE {
+        register_and_close(&server, seed).await;
+    }
+    // Past its free reconnects the node is charged to the address, whose
+    // budget its join already used, and the handler is not asked again.
+    let checks = server.handler.current_checks.load(Ordering::Relaxed);
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::RateLimited
+    );
+    assert_eq!(
+        server.handler.current_checks.load(Ordering::Relaxed),
+        checks
+    );
+}
+
 #[tokio::test]
 async fn a_registered_connection_is_counted_and_a_refused_one_is_not() {
     // The handler counts live control connections; the flag it receives on the

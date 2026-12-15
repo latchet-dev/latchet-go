@@ -6,42 +6,50 @@
 //! changes) and keeps the result where status and doctor can read it.
 
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use latchet_core::node::Node;
-use latchet_proto::errors::ErrorObject;
-use latchet_proto::ip::Ipv4Cidr;
-use latchet_proto::naming::DNS_OVERLAY_ADDR;
+use latchet_core::state::StateLocation;
 use latchet_proto::netmap::Netmap;
+use latchet_tun::{choose, Blocked, LocalBlock};
 
 use crate::sys::host_net;
+use crate::sys::tun_bridge::StartError;
 use crate::tun_check::{
-    check_egress, check_egress_v6, check_takeover, partition_peers, partition_targets, refusal,
-    Egress, EgressState, HostFacts, Takeover, TunChecks,
+    block_facts, check_egress, check_egress_v6, check_takeover, egress_probes, partition_targets,
+    Conflict, Egress, EgressState, HostFacts, Takeover, TunChecks,
 };
 
 pub use crate::tun_check::SharedChecks;
 
-/// The route targets and peer addresses last judged, and the routes allowed.
-type TargetCache = (Vec<(Ipv4Addr, u8)>, Vec<Ipv4Addr>, Vec<(Ipv4Addr, u8)>);
+/// How often the host is read again when nothing asked for it.
+///
+/// A route or policy rule that steals the block can appear at any time, not
+/// only when the network map changes. One round asks the kernel about a few
+/// dozen addresses, so once a minute keeps the cost negligible.
+const MONITOR_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The route targets last judged and the routes allowed.
+type TargetCache = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv4Addr, u8)>);
 
 /// What one bridge asks the guard to protect.
 pub struct GuardSpec {
-    /// Reserved mapping ranges the bridge routes into the device.
-    pub mapping: Vec<(String, Ipv4Cidr)>,
     /// Interface name the device is created with.
     pub device: String,
     /// The resolver file the bridge manages.
     pub resolv_conf: PathBuf,
     /// Control plane host name or address.
     pub control_host: Option<String>,
-    /// Whether the bridge answers DNS on the reserved overlay address.
+    /// Whether the bridge connects its answerer to the system resolver.
     pub dns: bool,
+    /// The state directory whose `node-config.json` keeps the chosen block and
+    /// the address seed, or `None` for a node that keeps no state.
+    pub state_dir: Option<PathBuf>,
 }
 
 /// The conflict guard of one TUN bridge.
@@ -52,35 +60,202 @@ pub struct TunGuard {
     facts_available: bool,
     wake: Notify,
     targets: Mutex<Option<TargetCache>>,
+    block: LocalBlock,
+    seed: [u8; 16],
+    /// Pinned addresses in use, sampled by the egress check.
+    active: Mutex<Vec<Ipv4Addr>>,
+    /// The block given up for this one when this start had to move.
+    moved: Option<BlockMove>,
+    /// Whether the block and the seed may be written to the preferences.
+    keepable: bool,
+    /// Set once, with the reason, when something took the block while the
+    /// bridge runs; the owner of the bridge then moves to another block.
+    lost: watch::Sender<Option<String>>,
+    /// Set once, with the reason, when the IPv6 overlay of the device turned
+    /// out to leak; the owner of the bridge then takes IPv6 off the device.
+    lost6: watch::Sender<Option<String>>,
+    /// True once IPv6 was taken off: it is not checked again in this run.
+    ipv6_off: std::sync::atomic::AtomicBool,
+    /// True when the device carries the IPv6 overlay. A device that could not
+    /// be given its IPv6 address has nothing to leak, and asking the kernel
+    /// about that address would only find the host's default route.
+    ipv6_on: std::sync::atomic::AtomicBool,
+    /// The fake-ip probe of this run: made at the start, and again only when
+    /// the name servers or the default gateways change.
+    fake_ip: Arc<host_net::FakeIpProbe>,
+}
+
+/// A block given up for another one, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockMove {
+    /// The block given up.
+    pub from: LocalBlock,
+    /// The block used now.
+    pub to: LocalBlock,
+    /// What took the old one, as one readable clause.
+    pub reason: String,
+    /// True when no block was kept from an earlier run: the preferred block
+    /// was never in use, so nothing moved, a different one was picked.
+    pub first_choice: bool,
+}
+
+impl BlockMove {
+    /// The line status, doctor and the log show.
+    pub fn text(&self) -> String {
+        if self.first_choice {
+            return format!("Local addresses use {} because {}.", self.to, self.reason);
+        }
+        format!(
+            "Local addresses moved from {} to {} because {}.",
+            self.from, self.to, self.reason
+        )
+    }
+}
+
+/// The block this start runs on, the node's address seed and the move it made.
+struct Chosen {
+    block: LocalBlock,
+    seed: [u8; 16],
+    moved: Option<BlockMove>,
+    /// False when the preferences could not be read: the seed is a new one
+    /// and the file is not written over.
+    keepable: bool,
+}
+
+/// Chooses the block against `host` and reads the address seed from the node
+/// preferences at `location`.
+///
+/// Nothing is written here: the block is kept only once the bridge runs on it
+/// ([keep_chosen]), so a start that fails later, for lack of permission or
+/// because the block's route cannot go in, leaves the preferences, `tun`
+/// among them, as they were.
+fn choose_block(
+    location: Option<&StateLocation>,
+    host: &latchet_tun::HostFacts,
+    given_up: &[Blocked],
+) -> Result<Chosen, StartError> {
+    let saved = location.and_then(|location| {
+        latchet_core::state::load_preferences(location)
+            .map_err(|error| warn!(error = %error.message, "the node preferences could not be read; choosing the local address block again"))
+            .ok()
+    });
+    let stored = saved
+        .and_then(|saved| saved.local_block)
+        .and_then(LocalBlock::candidate);
+    let candidates = open_candidates(given_up);
+    let block = match choose(&candidates, stored, host) {
+        Ok(block) => block,
+        Err(blocked) => {
+            let blocked = all_blocked(given_up, blocked);
+            for candidate in &blocked {
+                warn!(block = %candidate.block, reason = %candidate.reason, "a local address block is in use on this host");
+            }
+            return Err(StartError::NoFreeBlock(blocked));
+        }
+    };
+    // Only a real change is worth a line; a kept block is not news.
+    let moved = block_left(stored, &LocalBlock::candidates(), block).map(|passed| {
+        let reason = given_up
+            .iter()
+            .find(|gone| gone.block == passed)
+            .map(|gone| gone.reason.clone())
+            .or_else(|| latchet_tun::block::conflict(passed, host))
+            .unwrap_or_else(|| String::from("this host uses it"));
+        BlockMove {
+            from: passed,
+            to: block,
+            reason,
+            first_choice: stored.is_none(),
+        }
+    });
+    if let Some(moved) = &moved {
+        info!("{}", moved.text());
+    }
+    let read = latchet_core::state::local_addr_seed(location.unwrap_or(&StateLocation::Memory))
+        .map_err(StartError::Failed)?;
+    if let Some(error) = &read.not_kept {
+        warn!(error = %error.message, "the chosen local address block cannot be saved; it may change after a restart");
+    }
+    Ok(Chosen {
+        block,
+        seed: read.seed,
+        moved,
+        keepable: read.not_kept.is_none(),
+    })
+}
+
+/// Keeps the chosen block and the seed in the node preferences at `location`.
+fn keep_chosen(location: &StateLocation, block: LocalBlock, seed: [u8; 16]) {
+    if let Some(error) = latchet_core::state::save_local_block(location, block.network(), seed) {
+        warn!(error = %error.message, "the chosen local address block could not be saved; it may change after a restart");
+    }
+}
+
+/// The candidates still open: every one this run did not give up.
+pub fn open_candidates(given_up: &[Blocked]) -> Vec<LocalBlock> {
+    LocalBlock::candidates()
+        .into_iter()
+        .filter(|block| given_up.iter().all(|gone| gone.block != *block))
+        .collect()
+}
+
+/// Every candidate with the reason it cannot be used: the ones given up in
+/// this run and the ones the host blocks now, in candidate order.
+fn all_blocked(given_up: &[Blocked], blocked: Vec<Blocked>) -> Vec<Blocked> {
+    let mut all: Vec<Blocked> = given_up.iter().cloned().chain(blocked).collect();
+    let order = LocalBlock::candidates();
+    all.sort_by_key(|blocked| order.iter().position(|block| *block == blocked.block));
+    all.dedup_by_key(|blocked| blocked.block);
+    all
 }
 
 impl TunGuard {
-    /// Checks the host before the device is created.
+    /// Reads the host before the device is created and chooses the local
+    /// address block.
     ///
-    /// Refuses when the overlay or a mapping range is occupied or a control
-    /// plane, relay or resolver address would be routed into the device. A host
-    /// that cannot be inspected is not refused; the report says it was not
-    /// checked.
-    pub async fn preflight(node: &Node, spec: GuardSpec) -> Result<Arc<Self>, ErrorObject> {
-        let facts = read_facts(&spec).await;
-        let device = spec.device.clone();
-        let mut checks = TunChecks {
+    /// The block kept from an earlier run stays while it is usable; otherwise
+    /// the first candidate nothing on the host uses is taken and kept. The
+    /// blocks in `given_up` were taken from this daemon while it ran and are
+    /// not chosen again before it restarts, so a block that comes and goes
+    /// cannot make the bridge move back and forth. Only when every candidate
+    /// is in use or given up does this fail, with the reason for each. A host
+    /// that cannot be inspected is not refused: the first open candidate (or
+    /// the kept one) is used and the report says the host was not checked.
+    pub async fn preflight(
+        node: &Node,
+        spec: GuardSpec,
+        given_up: &[Blocked],
+    ) -> Result<Arc<Self>, StartError> {
+        let fake_ip = Arc::new(host_net::FakeIpProbe::default());
+        let facts = read_facts(&spec, Arc::clone(&fake_ip)).await;
+        let map = node.netmap();
+        let location = spec
+            .state_dir
+            .as_ref()
+            .map(|directory| StateLocation::directory(directory.clone()));
+        let relays = map.as_deref().map(relay_addresses).unwrap_or_default();
+        let targets = map.as_deref().map(route_targets).unwrap_or_default();
+        // The device does not exist yet, so no interface on the host is ours:
+        // a device of the same name belongs to another daemon on this host,
+        // and its block is as taken as anyone else's.
+        let host = facts
+            .as_ref()
+            .map(|facts| block_facts(facts, "", &relays, &targets))
+            .unwrap_or_default();
+        let Chosen {
+            block,
+            seed,
+            moved,
+            keepable,
+        } = choose_block(location.as_ref(), &host, given_up)?;
+        let checks = TunChecks {
             checked: facts.is_some(),
             ipv6_disabled: host_net::ipv6_disabled(None),
             ..TunChecks::default()
         };
-        if let (Some(facts), Some(map)) = (&facts, node.netmap()) {
-            let takeover = takeover_for(&spec, &map);
-            let (conflicts, hints) =
-                check_takeover(&takeover, facts, &spec.device, own_resolver(&spec));
-            if !conflicts.is_empty() {
-                for conflict in &conflicts {
-                    warn!(conflict = %conflict.text(), "TUN mode conflicts with the host");
-                }
-                return Err(refusal(&conflicts));
-            }
-            checks.hints = hints;
-        }
+        let device = spec.device.clone();
+        let (lost, _) = watch::channel(None);
+        let (lost6, _) = watch::channel(None);
         Ok(Arc::new(Self {
             spec,
             checks: Arc::new(Mutex::new(checks)),
@@ -88,7 +263,81 @@ impl TunGuard {
             facts_available: facts.is_some(),
             wake: Notify::new(),
             targets: Mutex::new(None),
+            block,
+            seed,
+            active: Mutex::new(Vec::new()),
+            moved,
+            keepable,
+            lost,
+            lost6,
+            ipv6_off: std::sync::atomic::AtomicBool::new(false),
+            ipv6_on: std::sync::atomic::AtomicBool::new(false),
+            fake_ip,
         }))
+    }
+
+    /// Records whether the device carries the IPv6 overlay; the leak check
+    /// asks about IPv6 only when it does.
+    pub fn set_ipv6(&self, on: bool) {
+        self.ipv6_on.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// True when the leak check asks about IPv6: the device carries it and it
+    /// was not taken off.
+    fn checks6(&self) -> bool {
+        self.ipv6_on.load(std::sync::atomic::Ordering::Acquire)
+            && !self.ipv6_off.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Keeps the block and the address seed in the node preferences. Called
+    /// once the bridge runs on the block, so the next start begins there.
+    pub fn keep_block(&self) {
+        if self.keepable {
+            keep_chosen(&self.state_location(), self.block, self.seed);
+        }
+    }
+
+    /// The block given up for this one when this start had to move.
+    pub fn moved(&self) -> Option<&BlockMove> {
+        self.moved.as_ref()
+    }
+
+    /// Becomes `Some(reason)` when something took the block while the bridge
+    /// runs.
+    pub fn lost(&self) -> watch::Receiver<Option<String>> {
+        self.lost.subscribe()
+    }
+
+    /// Becomes `Some(reason)` when the IPv6 overlay of the device leaks and
+    /// IPv6 has to come off the bridge.
+    pub fn lost6(&self) -> watch::Receiver<Option<String>> {
+        self.lost6.subscribe()
+    }
+
+    /// The local address block this bridge uses.
+    pub fn block(&self) -> LocalBlock {
+        self.block
+    }
+
+    /// The seed that spreads peer names over the pinned range.
+    pub fn seed(&self) -> [u8; 16] {
+        self.seed
+    }
+
+    /// Where the pinned names are kept across restarts.
+    pub fn state_location(&self) -> StateLocation {
+        self.spec
+            .state_dir
+            .clone()
+            .map(StateLocation::directory)
+            .unwrap_or(StateLocation::Memory)
+    }
+
+    /// Records the pinned addresses in use, for the egress check.
+    pub fn set_active(&self, addresses: Vec<Ipv4Addr>) {
+        if let Ok(mut active) = self.active.lock() {
+            *active = addresses;
+        }
     }
 
     /// The shared result for status and doctor.
@@ -103,47 +352,44 @@ impl TunGuard {
         }
     }
 
-    /// The routes to install for the route targets and the peer addresses,
-    /// without the ones that clash with the host; those are recorded.
+    /// The routes to install for the route targets, without the ones that
+    /// clash with the host; those are recorded.
     ///
-    /// Each peer gets a host route (`/32`). The host is read again only when
-    /// the targets or the peers changed.
-    pub fn allow_routes(
-        &self,
-        targets: &[(Ipv4Addr, u8)],
-        peers: &[Ipv4Addr],
-        node: &Node,
-    ) -> Vec<(Ipv4Addr, u8)> {
-        let everything = || {
-            let mut all = targets.to_vec();
-            all.extend(peers.iter().map(|peer| (*peer, 32)));
-            all
-        };
+    /// The host is read again only when the targets changed.
+    pub fn allow_routes(&self, targets: &[(Ipv4Addr, u8)], node: &Node) -> Vec<(Ipv4Addr, u8)> {
         if !self.facts_available {
-            return everything();
+            return targets.to_vec();
         }
         if let Ok(cache) = self.targets.lock() {
-            if let Some((seen, seen_peers, allowed)) = cache.as_ref() {
-                if seen == targets && seen_peers == peers {
+            if let Some((seen, allowed)) = cache.as_ref() {
+                if seen == targets {
                     return allowed.clone();
                 }
             }
         }
-        let Ok(facts) = host_net::gather(&self.spec.resolv_conf, self.spec.control_host.as_deref())
-        else {
-            return everything();
+        // The route targets are checked against the host's routes and
+        // addresses only; the fake-ip answer plays no part, and its lookup
+        // could hold this thread up to the probe's wait.
+        let Ok(facts) = host_net::gather(
+            &self.spec.resolv_conf,
+            self.spec.control_host.as_deref(),
+            Some(self.block.self_addr()),
+            host_net::FakeIp::Skip,
+        ) else {
+            return targets.to_vec();
         };
         let relays = node
             .netmap()
             .map(|map| relay_addresses(&map))
             .unwrap_or_default();
         let own = self.device_name();
-        let (mut allowed, mut skipped) =
-            partition_targets(targets, &relays, &facts, &own, own_resolver(&self.spec));
-        let (peers_allowed, peers_skipped) =
-            partition_peers(peers, &relays, &facts, &own, own_resolver(&self.spec));
-        allowed.extend(peers_allowed.into_iter().map(|peer| (peer, 32)));
-        skipped.extend(peers_skipped);
+        let (allowed, skipped) = partition_targets(
+            targets,
+            &relays,
+            &facts,
+            &own,
+            own_resolver(&self.spec, self.block),
+        );
         for conflict in &skipped {
             warn!(conflict = %conflict.text(), "a route target was skipped because it conflicts with the host");
         }
@@ -151,7 +397,7 @@ impl TunGuard {
             checks.skipped_routes = skipped;
         }
         if let Ok(mut cache) = self.targets.lock() {
-            *cache = Some((targets.to_vec(), peers.to_vec(), allowed.clone()));
+            *cache = Some((targets.to_vec(), allowed.clone()));
         }
         allowed
     }
@@ -190,67 +436,50 @@ impl TunGuard {
             .unwrap_or_default()
     }
 
-    /// Starts the task that re-reads the host after every request.
+    /// Starts the task that re-reads the host after every request, and once a
+    /// [MONITOR_PERIOD] without one.
     ///
-    /// It checks the egress of the local overlay address and the peers, and
-    /// whether the overlay addresses now clash with something that appeared
-    /// after the start.
+    /// It checks that traffic to the block still enters the device, and
+    /// whether something that appeared after the start now uses the block.
+    /// When either fails, the block is given up: [lost](Self::lost) names the
+    /// reason and the monitor stops, since the bridge is torn down next.
     pub fn spawn_monitor(self: &Arc<Self>, node: Node) -> JoinHandle<()> {
         let guard = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                guard.wake.notified().await;
+                tokio::select! {
+                    _ = guard.wake.notified() => {}
+                    _ = tokio::time::sleep(MONITOR_PERIOD) => {}
+                }
                 let Some(map) = node.netmap() else {
                     continue;
                 };
-                let device = guard.device_name();
-                let spec_resolv = guard.spec.resolv_conf.clone();
-                let control = guard.spec.control_host.clone();
-                let own = map.self_node.ip;
-                let peers: Vec<Ipv4Addr> = map.peers.iter().map(|peer| peer.ip).collect();
-                let own6 = map.self_node.ip6;
-                let peers6: Vec<std::net::Ipv6Addr> =
-                    map.peers.iter().filter_map(|peer| peer.ip6).collect();
-                let takeover = takeover_for(&guard.spec, &map);
-                let resolver = own_resolver(&guard.spec);
-                let probe_device = device.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let ipv6_disabled = host_net::ipv6_disabled(Some(&probe_device));
-                    let mut egress = check_egress(&probe_device, own, &peers, &host_net::route_get);
-                    if ipv6_disabled == Some(false) {
-                        if let Some(own6) = own6 {
-                            let egress6 = check_egress_v6(
-                                &probe_device,
-                                own6,
-                                &peers6,
-                                &host_net::route_get_v6,
-                            );
-                            if egress6.state != EgressState::NotChecked {
-                                egress.checked += egress6.checked;
-                                egress.total += egress6.total;
-                                egress.leaks.extend(egress6.leaks);
-                                if !egress.leaks.is_empty() {
-                                    egress.state = EgressState::Error;
-                                }
-                            }
-                        }
-                    }
-                    let conflicts = host_net::gather(&spec_resolv, control.as_deref())
-                        .ok()
-                        .map(|facts| check_takeover(&takeover, &facts, &probe_device, resolver).0)
-                        .unwrap_or_default();
-                    (egress, conflicts, ipv6_disabled)
+                let inputs = Arc::new(guard.round_inputs(&map));
+                let first = run_round(Arc::clone(&inputs)).await;
+                let Some(round) = confirmed_round(first, CONFIRM_DELAY, || {
+                    let inputs = Arc::clone(&inputs);
+                    // The confirming round asks the resolver again instead of
+                    // repeating the answer that led to the finding.
+                    inputs.fake_ip.forget();
+                    async move { run_round(inputs).await }
                 })
-                .await;
-                let Ok((egress, conflicts, ipv6_disabled)) = result else {
+                .await
+                else {
                     continue;
                 };
+                let Round {
+                    egress,
+                    conflicts,
+                    ipv6_disabled,
+                    lost,
+                    leak6,
+                } = round;
                 if egress.state == EgressState::Error {
                     for leak in &egress.leaks {
                         error!(
                             address = %leak.address,
                             device = %leak.device,
-                            "traffic to an overlay address does not enter the TUN device and leaves in the clear through another interface"
+                            "traffic to a local TUN address does not enter the TUN device and leaves in the clear through another interface"
                         );
                     }
                 }
@@ -262,22 +491,210 @@ impl TunGuard {
                     checks.conflicts = conflicts;
                     checks.ipv6_disabled = ipv6_disabled;
                 }
+                if let Some(reason) = lost {
+                    warn!(block = %guard.block, %reason, "the local address block is no longer usable on this host");
+                    guard.lost.send_replace(Some(reason));
+                    return;
+                }
+                if let Some(reason) = leak6 {
+                    warn!(%reason, "IPv6 traffic of the overlay does not enter the TUN device; IPv6 is switched off for this run");
+                    guard
+                        .ipv6_off
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    guard.lost6.send_replace(Some(reason));
+                }
             }
         })
     }
+
+    /// Everything one round of the monitor needs, read once so that the
+    /// confirming round asks the same questions.
+    fn round_inputs(&self, map: &Netmap) -> RoundInputs {
+        let active = self
+            .active
+            .lock()
+            .map(|active| active.clone())
+            .unwrap_or_default();
+        let relays = relay_addresses(map);
+        RoundInputs {
+            device: self.device_name(),
+            resolv_conf: self.spec.resolv_conf.clone(),
+            control_host: self.spec.control_host.clone(),
+            block: self.block,
+            probes: egress_probes(self.block, &active),
+            own6: Some(map.self_node.ip6),
+            peers6: map.peers.iter().map(|peer| peer.ip6).collect(),
+            targets: route_targets(map),
+            takeover: takeover_for(self.block, relays.clone()),
+            relays,
+            resolver: own_resolver(&self.spec, self.block),
+            check6: self.checks6(),
+            fake_ip: Arc::clone(&self.fake_ip),
+        }
+    }
 }
 
-async fn read_facts(spec: &GuardSpec) -> Option<HostFacts> {
-    let resolv = spec.resolv_conf.clone();
-    let control = spec.control_host.clone();
-    tokio::task::spawn_blocking(move || host_net::gather(&resolv, control.as_deref()).ok())
+/// How long a conflict or leak must persist before it counts: a route that is
+/// being replaced or a lookup that raced with a link change shows up once and
+/// is gone, and giving up the block over it would drop every connection.
+const CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What one round of the monitor asks.
+struct RoundInputs {
+    device: String,
+    resolv_conf: PathBuf,
+    control_host: Option<String>,
+    block: LocalBlock,
+    probes: Vec<Ipv4Addr>,
+    own6: Option<std::net::Ipv6Addr>,
+    peers6: Vec<std::net::Ipv6Addr>,
+    targets: Vec<(Ipv4Addr, u8)>,
+    takeover: Takeover,
+    relays: Vec<Ipv4Addr>,
+    resolver: Option<Ipv4Addr>,
+    check6: bool,
+    fake_ip: Arc<host_net::FakeIpProbe>,
+}
+
+/// What one round found.
+#[derive(Debug, Clone)]
+struct Round {
+    egress: Egress,
+    conflicts: Vec<Conflict>,
+    ipv6_disabled: Option<bool>,
+    /// Why the block cannot be used any more, when something took it.
+    lost: Option<String>,
+    /// Why the IPv6 overlay does not enter the device, when it does not.
+    leak6: Option<String>,
+}
+
+/// Whether a round asks about the IPv6 overlay. Only Linux can tell that IPv6
+/// is switched off (`Some(true)`); elsewhere the answer is unknown and the
+/// check runs, since the device carries IPv6 whenever `check6` is set.
+fn checks_ipv6(check6: bool, ipv6_disabled: Option<bool>) -> bool {
+    check6 && ipv6_disabled != Some(true)
+}
+
+/// Reads the host and asks the kernel, off the async threads.
+async fn run_round(inputs: Arc<RoundInputs>) -> Option<Round> {
+    tokio::task::spawn_blocking(move || round(&inputs))
         .await
         .ok()
-        .flatten()
 }
 
-fn own_resolver(spec: &GuardSpec) -> Option<Ipv4Addr> {
-    spec.dns.then_some(DNS_OVERLAY_ADDR)
+fn round(inputs: &RoundInputs) -> Round {
+    let own = inputs.block.self_addr();
+    let ipv6_disabled = host_net::ipv6_disabled(Some(&inputs.device));
+    let mut egress = check_egress(&inputs.device, own, &inputs.probes, &host_net::route_get);
+    // An IPv4 leak is the block's: another block fixes it. An IPv6 leak is not,
+    // so it only switches the IPv6 half off.
+    let leaked = egress
+        .leaks
+        .first()
+        .map(|leak| format!("traffic to {} leaves through {}", leak.address, leak.device));
+    let mut leak6 = None;
+    if checks_ipv6(inputs.check6, ipv6_disabled) {
+        if let Some(own6) = inputs.own6 {
+            let egress6 = check_egress_v6(
+                &inputs.device,
+                own6,
+                &inputs.peers6,
+                &host_net::route_get_v6,
+            );
+            if egress6.state != EgressState::NotChecked {
+                leak6 = egress6.leaks.first().map(|leak| {
+                    format!("traffic to {} leaves through {}", leak.address, leak.device)
+                });
+                egress.checked += egress6.checked;
+                egress.total += egress6.total;
+                egress.leaks.extend(egress6.leaks);
+                if !egress.leaks.is_empty() {
+                    egress.state = EgressState::Error;
+                }
+            }
+        }
+    }
+    let facts = host_net::gather(
+        &inputs.resolv_conf,
+        inputs.control_host.as_deref(),
+        Some(own),
+        host_net::FakeIp::Remembered(&inputs.fake_ip),
+    )
+    .ok();
+    let conflicts = facts
+        .as_ref()
+        .map(|facts| check_takeover(&inputs.takeover, facts, &inputs.device, inputs.resolver))
+        .unwrap_or_default();
+    let taken = facts.as_ref().and_then(|facts| {
+        let host = block_facts(facts, &inputs.device, &inputs.relays, &inputs.targets);
+        latchet_tun::block::conflict(inputs.block, &host)
+    });
+    Round {
+        egress,
+        conflicts,
+        ipv6_disabled,
+        lost: taken.or(leaked),
+        leak6,
+    }
+}
+
+/// A round whose finding must hold twice before it counts.
+///
+/// When the first round found the block taken or the IPv6 overlay leaking,
+/// `again` runs after `delay` and only what both rounds found is kept; the
+/// second round's readings are the ones reported. A round that could not run
+/// at all counts as nothing found, and `None` is returned when the first one
+/// did not run.
+async fn confirmed_round<F, Fut>(
+    first: Option<Round>,
+    delay: std::time::Duration,
+    again: F,
+) -> Option<Round>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<Round>>,
+{
+    let first = first?;
+    if first.lost.is_none() && first.leak6.is_none() {
+        return Some(first);
+    }
+    tokio::time::sleep(delay).await;
+    let Some(mut second) = again().await else {
+        return Some(Round {
+            lost: None,
+            leak6: None,
+            ..first
+        });
+    };
+    if first.lost.is_none() {
+        second.lost = None;
+    }
+    if first.leak6.is_none() {
+        second.leak6 = None;
+    }
+    Some(second)
+}
+
+async fn read_facts(spec: &GuardSpec, fake_ip: Arc<host_net::FakeIpProbe>) -> Option<HostFacts> {
+    let resolv = spec.resolv_conf.clone();
+    let control = spec.control_host.clone();
+    tokio::task::spawn_blocking(move || {
+        host_net::gather(
+            &resolv,
+            control.as_deref(),
+            None,
+            host_net::FakeIp::Remembered(&fake_ip),
+        )
+        .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The answerer address the system resolver may name, which is ours.
+fn own_resolver(spec: &GuardSpec, block: LocalBlock) -> Option<Ipv4Addr> {
+    spec.dns.then_some(block.dns())
 }
 
 fn relay_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
@@ -288,44 +705,72 @@ fn relay_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// The overlay addresses of the peers, which get one host route each.
-pub fn peer_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
-    let mut peers: Vec<Ipv4Addr> = map
-        .peers
-        .iter()
-        .map(|peer| peer.ip)
-        .filter(|ip| *ip != map.self_node.ip)
-        .collect();
-    peers.sort();
-    peers.dedup();
-    peers
+/// The IP and CIDR targets of the routes this node may use, without the exit
+/// route: the block must stay clear of them, and only they become kernel
+/// routes.
+pub fn route_targets(map: &Netmap) -> Vec<(Ipv4Addr, u8)> {
+    map.self_node
+        .routes_out
+        .as_deref()
+        .map(latchet_tun::mapping::ipv4_route_targets)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, prefix)| *prefix != 0)
+        .collect()
 }
 
-fn takeover_for(spec: &GuardSpec, map: &Netmap) -> Takeover {
-    let mut in_use = vec![map.self_node.ip];
-    in_use.extend(map.peers.iter().map(|peer| peer.ip));
+fn takeover_for(block: LocalBlock, relays: Vec<Ipv4Addr>) -> Takeover {
     Takeover {
-        in_use,
-        mapping: spec.mapping.clone(),
-        relays: relay_addresses(map),
+        mapping: vec![(String::from("local address block"), block.cidr())],
+        relays,
     }
+}
+
+/// The block this run gave up: the kept one when there is one and it is not
+/// the one chosen now, the first candidate when nothing was kept. `None` when
+/// the choice is the kept block, which is what every ordinary restart does.
+fn block_left(
+    stored: Option<LocalBlock>,
+    candidates: &[LocalBlock],
+    chosen: LocalBlock,
+) -> Option<LocalBlock> {
+    let previous = match stored {
+        Some(stored) => Some(stored),
+        None => candidates.first().copied(),
+    };
+    previous.filter(|previous| *previous != chosen)
+}
+
+/// The block kept in `state_dir` by an earlier run, if it is still a candidate.
+fn kept_block(state_dir: &Path) -> Option<LocalBlock> {
+    let location = StateLocation::directory(state_dir.to_path_buf());
+    latchet_core::state::load_preferences(&location)
+        .ok()
+        .and_then(|saved| saved.local_block)
+        .and_then(LocalBlock::candidate)
 }
 
 /// The checks the doctor runs when TUN mode is not running: what would happen
 /// if it were enabled now.
+///
+/// The doctor has no say over the block, so the ranges it passes are not used:
+/// the block kept in `state_dir` is judged first, as the daemon does, then
+/// every candidate, and the report says which one would be taken, or why none
+/// could be.
 pub fn preflight_report(
     node: &Node,
     control_host: Option<&str>,
-    mapping: Vec<(String, Ipv4Cidr)>,
+    state_dir: &Path,
+    _mapping: Vec<(String, latchet_proto::ip::Ipv4Cidr)>,
 ) -> TunChecks {
-    let spec = GuardSpec {
-        mapping,
-        device: String::from("latchet0"),
-        resolv_conf: PathBuf::from("/etc/resolv.conf"),
-        control_host: control_host.map(str::to_owned),
-        dns: false,
-    };
-    let Ok(facts) = host_net::gather(&spec.resolv_conf, spec.control_host.as_deref()) else {
+    // TUN mode is not running, so no device on this host is this daemon's.
+    let device = "";
+    let Ok(facts) = host_net::gather(
+        std::path::Path::new("/etc/resolv.conf"),
+        control_host,
+        None,
+        host_net::FakeIp::Probe,
+    ) else {
         return TunChecks::default();
     };
     let mut checks = TunChecks {
@@ -337,23 +782,337 @@ pub fn preflight_report(
     let Some(map) = node.netmap() else {
         return checks;
     };
-    let takeover = takeover_for(&spec, &map);
-    let (conflicts, hints) = check_takeover(&takeover, &facts, &spec.device, None);
-    checks.conflicts = conflicts;
-    checks.hints = hints;
-    let targets = map
-        .self_node
-        .routes_out
-        .as_deref()
-        .map(latchet_tun::mapping::ipv4_route_targets)
-        .unwrap_or_default();
-    let targets: Vec<(Ipv4Addr, u8)> = targets
-        .into_iter()
-        .filter(|(_, prefix)| *prefix != 0)
-        .collect();
     let relays = relay_addresses(&map);
-    let mut skipped = partition_targets(&targets, &relays, &facts, &spec.device, None).1;
-    skipped.extend(partition_peers(&peer_addresses(&map), &relays, &facts, &spec.device, None).1);
-    checks.skipped_routes = skipped;
+    let targets = route_targets(&map);
+    let host = block_facts(&facts, device, &relays, &targets);
+    let candidates = LocalBlock::candidates();
+    match choose(&candidates, kept_block(state_dir), &host) {
+        Ok(block) => {
+            if let Some(passed) = block_left(kept_block(state_dir), &candidates, block) {
+                let reason = latchet_tun::block::conflict(passed, &host).unwrap_or_default();
+                checks.hints.push(format!(
+                    "TUN mode would use the local addresses {block}, because {reason}."
+                ));
+            }
+        }
+        Err(blocked) => {
+            checks.conflicts = blocked
+                .into_iter()
+                .map(|blocked| Conflict {
+                    range: format!("local address block {}", blocked.block),
+                    with: blocked.reason,
+                })
+                .collect();
+        }
+    }
+    checks.skipped_routes = partition_targets(&targets, &relays, &facts, device, None).1;
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidates() -> Vec<LocalBlock> {
+        LocalBlock::candidates()
+    }
+
+    fn bare_guard() -> TunGuard {
+        let (lost, _) = watch::channel(None);
+        let (lost6, _) = watch::channel(None);
+        TunGuard {
+            spec: GuardSpec {
+                device: String::from("latchet0"),
+                resolv_conf: PathBuf::from("/nonexistent"),
+                control_host: None,
+                dns: false,
+                state_dir: None,
+            },
+            checks: Arc::new(Mutex::new(TunChecks::default())),
+            device: Mutex::new(String::from("latchet0")),
+            facts_available: false,
+            wake: Notify::new(),
+            targets: Mutex::new(None),
+            block: candidates()[0],
+            seed: [0; 16],
+            active: Mutex::new(Vec::new()),
+            moved: None,
+            keepable: false,
+            lost,
+            lost6,
+            ipv6_off: std::sync::atomic::AtomicBool::new(false),
+            ipv6_on: std::sync::atomic::AtomicBool::new(false),
+            fake_ip: Default::default(),
+        }
+    }
+
+    /// A device that could not be given its IPv6 address is not checked for
+    /// IPv6 leaks: the kernel would only show the host's default route for it.
+    #[test]
+    fn ipv6_is_checked_only_while_the_device_carries_it() {
+        let guard = bare_guard();
+        assert!(!guard.checks6());
+        guard.set_ipv6(true);
+        assert!(guard.checks6());
+        guard
+            .ipv6_off
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(!guard.checks6());
+    }
+
+    /// macOS cannot say whether IPv6 is switched off; the leak check must
+    /// still run there, and only a host that says it is off skips it.
+    #[test]
+    fn the_ipv6_leak_check_runs_where_the_ipv6_switch_cannot_be_read() {
+        assert!(checks_ipv6(true, None));
+        assert!(checks_ipv6(true, Some(false)));
+        assert!(!checks_ipv6(true, Some(true)));
+        assert!(!checks_ipv6(false, None));
+    }
+
+    #[test]
+    fn a_kept_block_that_is_not_the_first_candidate_is_not_news_on_restart() {
+        let all = candidates();
+        assert_eq!(block_left(Some(all[1]), &all, all[1]), None);
+    }
+
+    #[test]
+    fn a_kept_block_that_had_to_change_names_the_kept_one() {
+        let all = candidates();
+        assert_eq!(block_left(Some(all[1]), &all, all[2]), Some(all[1]));
+    }
+
+    #[test]
+    fn without_a_kept_block_the_first_candidate_is_the_one_passed_over() {
+        let all = candidates();
+        assert_eq!(block_left(None, &all, all[0]), None);
+        assert_eq!(block_left(None, &all, all[1]), Some(all[0]));
+    }
+
+    fn given_up(index: usize) -> Blocked {
+        Blocked {
+            block: candidates()[index],
+            reason: format!("reason {index}"),
+        }
+    }
+
+    #[test]
+    fn a_block_given_up_in_this_run_is_not_chosen_again() {
+        let all = candidates();
+        let gone = [given_up(0)];
+        let open = open_candidates(&gone);
+        assert!(!open.contains(&all[0]));
+        // The block came back free, and it is the kept one: still not taken.
+        let free = latchet_tun::HostFacts::default();
+        assert_eq!(choose(&open, Some(all[0]), &free), Ok(all[1]));
+        let gone = [given_up(0), given_up(1)];
+        assert_eq!(
+            choose(&open_candidates(&gone), Some(all[1]), &free),
+            Ok(all[2])
+        );
+    }
+
+    #[test]
+    fn with_every_block_given_up_each_keeps_its_reason_in_candidate_order() {
+        let all = candidates();
+        let gone: Vec<Blocked> = (0..all.len()).rev().map(given_up).collect();
+        let open = open_candidates(&gone);
+        assert!(open.is_empty());
+        let blocked =
+            choose(&open, None, &latchet_tun::HostFacts::default()).expect_err("nothing is left");
+        let blocked = all_blocked(&gone, blocked);
+        let order: Vec<LocalBlock> = blocked.iter().map(|blocked| blocked.block).collect();
+        assert_eq!(order, all);
+        assert_eq!(blocked[2].reason, "reason 2");
+    }
+
+    fn found(lost: Option<&str>, leak6: Option<&str>) -> Round {
+        Round {
+            egress: Egress::default(),
+            conflicts: Vec::new(),
+            ipv6_disabled: None,
+            lost: lost.map(str::to_owned),
+            leak6: leak6.map(str::to_owned),
+        }
+    }
+
+    /// A conflict seen once is a reading that raced with a change; only one
+    /// that is still there after the pause gives the block up.
+    #[tokio::test]
+    async fn a_finding_counts_only_when_the_second_round_agrees() {
+        let delay = std::time::Duration::ZERO;
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let clean = confirmed_round(Some(found(None, None)), delay, || async {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(found(Some("never asked"), None))
+        })
+        .await
+        .expect("round");
+        assert_eq!(clean.lost, None);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let gone = confirmed_round(
+            Some(found(Some("eth1 routes it"), Some("leak"))),
+            delay,
+            || async { Some(found(None, None)) },
+        )
+        .await
+        .expect("round");
+        assert_eq!((gone.lost, gone.leak6), (None, None));
+
+        let held = confirmed_round(Some(found(Some("eth1 routes it"), None)), delay, || async {
+            Some(found(Some("eth1 still routes it"), Some("a new v6 leak")))
+        })
+        .await
+        .expect("round");
+        assert_eq!(held.lost.as_deref(), Some("eth1 still routes it"));
+        assert_eq!(
+            held.leak6, None,
+            "a finding the first round did not make is not confirmed"
+        );
+
+        let unreadable =
+            confirmed_round(Some(found(Some("eth1 routes it"), None)), delay, || async {
+                None
+            })
+            .await
+            .expect("round");
+        assert_eq!(unreadable.lost, None);
+        assert!(
+            confirmed_round(None, delay, || async { Some(found(None, None)) })
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_move_names_both_blocks_and_the_reason() {
+        let all = candidates();
+        let moved = BlockMove {
+            from: all[0],
+            to: all[1],
+            reason: String::from(
+                "interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16",
+            ),
+            first_choice: false,
+        };
+        assert_eq!(
+            moved.text(),
+            "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16."
+        );
+        let first = BlockMove {
+            first_choice: true,
+            ..moved
+        };
+        assert_eq!(
+            first.text(),
+            "Local addresses use 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16."
+        );
+    }
+
+    fn temp_state(label: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("latchet-guard-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create the state directory");
+        directory
+    }
+
+    #[test]
+    fn a_move_keeps_the_new_block_and_the_seed_and_leaves_tun_on() {
+        let all = candidates();
+        let directory = temp_state("move");
+        let location = StateLocation::directory(directory.clone());
+        let mut preferences = latchet_core::state::NodePreferences {
+            tun: true,
+            ..Default::default()
+        };
+        preferences.local_block = Some(all[0].network());
+        preferences.local_addr_seed = Some([5; 16]);
+        latchet_core::state::save_preferences(&location, &preferences).expect("save");
+        let gone = [given_up(0)];
+        let chosen = choose_block(Some(&location), &latchet_tun::HostFacts::default(), &gone)
+            .unwrap_or_else(|_| panic!("a block is left"));
+        assert_eq!(chosen.block, all[1]);
+        assert_eq!(chosen.seed, [5; 16]);
+        assert!(chosen.keepable);
+        assert_eq!(
+            chosen.moved.map(|moved| (moved.from, moved.reason)),
+            Some((all[0], String::from("reason 0")))
+        );
+        // Choosing alone writes nothing: a start that fails after this must
+        // leave the block of the last run that worked.
+        assert_eq!(
+            latchet_core::state::load_preferences(&location)
+                .expect("load")
+                .local_block,
+            Some(all[0].network())
+        );
+        keep_chosen(&location, chosen.block, chosen.seed);
+        let after = latchet_core::state::load_preferences(&location).expect("load");
+        assert_eq!(after.local_block, Some(all[1].network()));
+        assert!(after.tun);
+        std::fs::remove_dir_all(&directory).expect("remove the state directory");
+    }
+
+    #[test]
+    fn a_first_start_writes_no_block_before_the_bridge_runs() {
+        let all = candidates();
+        let directory = temp_state("unkept");
+        let location = StateLocation::directory(directory.clone());
+        let chosen = choose_block(Some(&location), &latchet_tun::HostFacts::default(), &[])
+            .unwrap_or_else(|_| panic!("a block is free"));
+        assert_eq!(chosen.block, all[0]);
+        assert!(!directory.join("node-config.json").exists());
+        keep_chosen(&location, chosen.block, chosen.seed);
+        let kept = latchet_core::state::load_preferences(&location).expect("load");
+        assert_eq!(kept.local_block, Some(all[0].network()));
+        assert_eq!(kept.local_addr_seed, Some(chosen.seed));
+        std::fs::remove_dir_all(&directory).expect("remove the state directory");
+    }
+
+    #[test]
+    fn falling_back_leaves_the_preferences_and_tun_as_they_were() {
+        let all = candidates();
+        let directory = temp_state("fallback");
+        let location = StateLocation::directory(directory.clone());
+        let mut preferences = latchet_core::state::NodePreferences {
+            tun: true,
+            ..Default::default()
+        };
+        preferences.local_block = Some(all[0].network());
+        preferences.local_addr_seed = Some([5; 16]);
+        latchet_core::state::save_preferences(&location, &preferences).expect("save");
+        let file = directory.join("node-config.json");
+        let before = std::fs::read(&file).expect("read");
+        let gone: Vec<Blocked> = (0..all.len()).map(given_up).collect();
+        let result = choose_block(Some(&location), &latchet_tun::HostFacts::default(), &gone);
+        match result {
+            Err(StartError::NoFreeBlock(blocked)) => assert_eq!(blocked.len(), all.len()),
+            _ => panic!("no block may be left"),
+        }
+        assert_eq!(std::fs::read(&file).expect("read"), before);
+        assert!(
+            latchet_core::state::load_preferences(&location)
+                .expect("load")
+                .tun
+        );
+        std::fs::remove_dir_all(&directory).expect("remove the state directory");
+    }
+
+    #[test]
+    fn the_doctor_reads_the_block_the_daemon_kept() {
+        let all = candidates();
+        let directory =
+            std::env::temp_dir().join(format!("latchet-guard-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("create the state directory");
+        assert_eq!(kept_block(&directory), None);
+        latchet_core::state::keep_local_block(
+            &StateLocation::directory(directory.clone()),
+            all[1].network(),
+        )
+        .expect("keep the block");
+        assert_eq!(kept_block(&directory), Some(all[1]));
+        std::fs::remove_dir_all(&directory).expect("remove the state directory");
+    }
 }

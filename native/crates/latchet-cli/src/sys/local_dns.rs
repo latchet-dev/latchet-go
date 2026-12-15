@@ -5,14 +5,12 @@
 //! the UDP port of the local proxy with one reserved address that nothing
 //! routes to (the private network is reached through the proxy, by name), using
 //! the answerer of the TUN mode so both agree on which names exist.
-//!
-//! The answerer is part of the TUN crate, which is not built for Windows; there
-//! the proxy and its documents work without this DNS.
 
 use std::net::SocketAddrV4;
 
 use latchet_core::node::Node;
-use latchet_proto::errors::ErrorObject;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_tun::dns::{Records, Responder};
 use tokio::task::JoinHandle;
 
 /// A running answerer. Dropping it stops it.
@@ -26,78 +24,118 @@ impl Drop for LocalDns {
     }
 }
 
-/// Starts the answerer on `listen`, or does nothing where it is not available.
+/// Starts the answerer on `listen`.
 pub async fn start(node: Node, listen: SocketAddrV4) -> Result<Option<LocalDns>, ErrorObject> {
-    imp::start(node, listen).await
+    let socket = tokio::net::UdpSocket::bind(listen).await.map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("The local proxy's DNS cannot listen on UDP {listen}: {error}."),
+        )
+        .with_hint(
+            "Pick another port with --local-proxy=ADDRESS:PORT, or stop the program that uses it.",
+        )
+    })?;
+    let responder = Responder::placeholder(latchet_proto::naming::LOCAL_PROXY_PLACEHOLDER_ADDR);
+    Ok(Some(LocalDns {
+        task: tokio::spawn(serve(node, socket, responder)),
+    }))
 }
 
-#[cfg(unix)]
-mod imp {
-    use std::net::SocketAddrV4;
+/// The size of the buffer a DNS socket receives into.
+///
+/// Larger than any message the answerer takes, so an oversized datagram
+/// arrives whole and is dropped by the answerer instead of failing the
+/// receive: Windows reports a datagram larger than the buffer as an error.
+pub(super) const RECEIVE_BUFFER: usize = 4096;
 
-    use latchet_core::node::Node;
-    use latchet_proto::errors::{ErrorCode, ErrorObject};
-    use latchet_tun::dns::{Records, Responder, MAX_MESSAGE};
-
-    use super::LocalDns;
-
-    pub(super) async fn start(
-        node: Node,
-        listen: SocketAddrV4,
-    ) -> Result<Option<LocalDns>, ErrorObject> {
-        let socket = tokio::net::UdpSocket::bind(listen).await.map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::IoError,
-                format!("The local proxy's DNS cannot listen on UDP {listen}: {error}."),
-            )
-            .with_hint("Pick another port with --local-proxy=ADDRESS:PORT, or stop the program that uses it.")
-        })?;
-        let responder = Responder::placeholder(latchet_proto::naming::LOCAL_PROXY_PLACEHOLDER_ADDR);
-        Ok(Some(LocalDns {
-            task: tokio::spawn(serve(node, socket, responder)),
-        }))
-    }
-
-    /// Answers datagrams, following the network map of the node.
-    ///
-    /// The input is bounded by the answerer itself: a message larger than the
-    /// classic DNS limit is dropped, and an answer is never larger than that.
-    async fn serve(node: Node, socket: tokio::net::UdpSocket, mut responder: Responder) {
-        let mut buffer = vec![0u8; MAX_MESSAGE + 1];
-        let mut version = 0u64;
-        loop {
-            let Ok((length, source)) = socket.recv_from(&mut buffer).await else {
-                return;
-            };
-            if let Some(map) = node.netmap() {
-                if map.version != version {
-                    version = map.version;
-                    responder.set_records(Records::from_netmap(&map));
-                }
-            }
-            if let Some(reply) = responder.answer(&buffer[..length], latchet_tun::now_ms()) {
-                let _ = socket.send_to(&reply, source).await;
-            }
+/// Receives the next datagram; `None` once the socket is unusable.
+pub(super) async fn receive(
+    socket: &tokio::net::UdpSocket,
+    buffer: &mut [u8],
+) -> Option<(usize, std::net::SocketAddr)> {
+    loop {
+        match socket.recv_from(buffer).await {
+            Ok(received) => return Some(received),
+            Err(error) if passing(&error) => continue,
+            Err(_) => return None,
         }
     }
 }
 
-#[cfg(windows)]
-mod imp {
-    use std::net::SocketAddrV4;
+/// Windows' "message too long": a datagram larger than the buffer.
+const WSAEMSGSIZE: i32 = 10040;
 
-    use latchet_core::node::Node;
-    use latchet_proto::errors::ErrorObject;
+/// True for a receive error that says nothing about the socket, which is
+/// still fine; ending the loop on one would let any client switch the
+/// answerer off.
+///
+/// Windows reports an earlier answer that found no listener as an error of
+/// the next receive, and a datagram too large for the buffer as one; a
+/// signal can interrupt any receive.
+fn passing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
+    ) || (cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE))
+}
 
-    use super::LocalDns;
+/// Answers datagrams, following the network map of the node.
+///
+/// The input is bounded by the answerer itself: a message larger than the
+/// classic DNS limit is dropped, and an answer is never larger than that.
+async fn serve(node: Node, socket: tokio::net::UdpSocket, mut responder: Responder) {
+    let mut buffer = vec![0u8; RECEIVE_BUFFER];
+    let mut version = 0u64;
+    loop {
+        let Some((length, source)) = receive(&socket, &mut buffer).await else {
+            return;
+        };
+        if let Some(map) = node.netmap() {
+            if map.version != version {
+                version = map.version;
+                responder.set_records(Records::from_netmap_names(&map));
+            }
+        }
+        if let Some(reply) = responder.answer(&buffer[..length], latchet_tun::now_ms()) {
+            let _ = socket.send_to(&reply, source).await;
+        }
+    }
+}
 
-    pub(super) async fn start(
-        _node: Node,
-        _listen: SocketAddrV4,
-    ) -> Result<Option<LocalDns>, ErrorObject> {
-        tracing::warn!(
-            "the local proxy's DNS is not available on Windows; the proxy and its documents are"
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_that_leave_the_socket_usable_do_not_end_the_answerer() {
+        use std::io::{Error, ErrorKind};
+        assert!(passing(&Error::from(ErrorKind::ConnectionReset)));
+        assert!(passing(&Error::from(ErrorKind::Interrupted)));
+        assert_eq!(
+            passing(&Error::from_raw_os_error(WSAEMSGSIZE)),
+            cfg!(windows)
         );
-        Ok(None)
+        assert!(!passing(&Error::from(ErrorKind::PermissionDenied)));
+    }
+
+    /// An oversized datagram is dropped and the next query still answered.
+    #[tokio::test]
+    async fn an_oversized_datagram_does_not_stop_the_answerer() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = socket.local_addr().expect("address");
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        client.send_to(&[0u8; 1400], address).await.expect("send");
+        let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(b"\x01a\x00\x00\x01\x00\x01");
+        client.send_to(&query, address).await.expect("send");
+        let mut buffer = vec![0u8; RECEIVE_BUFFER];
+        let (length, _) = receive(&socket, &mut buffer).await.expect("first");
+        assert_eq!(length, 1400, "the whole datagram arrives");
+        let (length, _) = receive(&socket, &mut buffer).await.expect("second");
+        assert_eq!(&buffer[..length], &query[..]);
     }
 }

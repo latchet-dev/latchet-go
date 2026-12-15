@@ -83,8 +83,8 @@ pub struct PrivateNames {
     pub exact: Vec<String>,
     /// Patterns `*.name`: custom and route wildcards. The apex is not covered.
     pub wildcards: Vec<String>,
-    /// Networks as `a.b.c.d/n`: the overlay address of every peer (`/32`) and
-    /// the routed networks.
+    /// Networks as `a.b.c.d/n`: the routed networks. Node addresses are not
+    /// listed; nodes are reached by name.
     pub cidrs: Vec<String>,
 }
 
@@ -92,8 +92,9 @@ impl PrivateNames {
     /// Reads the names from a network map.
     pub fn from_netmap(map: &Netmap) -> Self {
         let mut names = Self::default();
-        let suffix = map.network.suffix.to_ascii_lowercase();
-        if !suffix.is_empty() {
+        // The text goes into rule files of other programs, so a suffix that is
+        // not a plain domain is left out even if a map got past validation.
+        if let Ok(suffix) = latchet_proto::names::parse_suffix(&map.network.suffix) {
             names.suffixes.push(suffix);
         }
         names
@@ -105,16 +106,6 @@ impl PrivateNames {
         for entry in map.names.as_deref().unwrap_or_default() {
             names.add_pattern(&entry.name);
         }
-        // One address per peer, not a range: the network may use any private
-        // range, and a range would also send everything else that lives there
-        // (another overlay tool, a carrier-grade NAT uplink) to this proxy,
-        // which refuses it.
-        names.cidrs.extend(
-            map.peers
-                .iter()
-                .filter(|peer| peer.ip != map.self_node.ip)
-                .map(|peer| format!("{}/32", peer.ip)),
-        );
         for route in map.self_node.routes_out.as_deref().unwrap_or_default() {
             for target in &route.targets {
                 match target {
@@ -162,9 +153,9 @@ impl PrivateNames {
 /// A host is an IP literal or a name, written the way the client sent it. The
 /// private network is: the nodes the map shows (short name or name under the
 /// suffix), the custom names, the host names and networks of the routes this
-/// node may use, every name under the network suffix, and the overlay addresses
-/// of the peers. The loopback and
-/// private ranges of this machine's own network are not part of it.
+/// node may use, and every name under the network suffix. An IP literal matches only a
+/// route target. The loopback and private ranges of this machine's own network
+/// are not part of it.
 pub fn is_private(map: &Netmap, host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || host.len() > 253 {
@@ -206,9 +197,6 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
 }
 
 fn ip_allowed(map: &Netmap, ip: Ipv4Addr) -> bool {
-    if ip != map.self_node.ip && map.peers.iter().any(|peer| peer.ip == ip) {
-        return true;
-    }
     map.self_node
         .routes_out
         .as_deref()

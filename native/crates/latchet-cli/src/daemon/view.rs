@@ -110,23 +110,54 @@ impl ControlView {
 pub struct TunView {
     /// Interface name the kernel assigned.
     pub device: String,
-    /// Overlay subnet in CIDR form.
-    pub overlay: String,
-    /// IPv6 overlay /48 prefix in CIDR form, when active on the TUN device.
+    /// The local address block names resolve into, in CIDR form.
+    pub local_block: String,
+    /// The address of the DNS answerer in the block.
+    pub dns_address: String,
+    /// IPv6 /48 prefix of the network in CIDR form, when active on the TUN device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overlay6: Option<String>,
+    pub ip6_prefix: Option<String>,
     /// File that carries the managed hosts block.
     pub hosts_file: String,
     /// Termination mode in use: "system-stack" or "userspace".
     pub mode: String,
     /// How the DNS answerer is connected: "off", "hosts" when the machine has
-    /// no per-domain resolver, otherwise the name of the connection.
+    /// no per-domain resolver or another program's entry keeps the network's
+    /// domain, otherwise the name of the connection.
     pub dns: String,
     /// The extra address the answerer is served on, for containers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_listen: Option<String>,
     /// Address conflicts found on this host and where overlay traffic goes.
     pub checks: TunChecks,
+    /// The block moves of this run, oldest first, each as one line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<String>,
+}
+
+impl TunView {
+    /// Looks again at whether the C library reaches systemd-resolved, when the
+    /// answerer is connected to it. The answer is read from the host files at
+    /// each status, not at the last name update, so a user who fixes the
+    /// resolver file sees it at once. Call before [settle_dns](Self::settle_dns).
+    pub fn recheck_libc(&mut self, reaches_resolved: &dyn Fn() -> bool) {
+        if self.dns == "systemd-resolved" {
+            self.checks.libc_skips_resolver = !reaches_resolved();
+        }
+    }
+
+    /// Reports "hosts" when the connection left the network's domain to
+    /// another program's entry, or when the machine's own programs do not go
+    /// through the resolver it is connected to, so status says the same as
+    /// doctor: for those programs only the hosts file names the peers.
+    pub fn settle_dns(&mut self) {
+        if self.dns != "off"
+            && self.dns != "hosts"
+            && (self.checks.dns_unused.is_some() || self.checks.libc_skips_resolver)
+        {
+            self.dns = String::from("hosts");
+        }
+    }
 }
 
 /// A snapshot of the running node.
@@ -142,10 +173,7 @@ pub struct StatusView {
     /// Registered node name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Overlay address assigned by the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip: Option<String>,
-    /// Derived IPv6 overlay address, when present in the network map.
+    /// Overlay IPv6 address; absent until the node has registered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip6: Option<String>,
     /// The network.
@@ -156,6 +184,10 @@ pub struct StatusView {
     /// Key exchange group of the control connection, such as `X25519MLKEM768`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_kx: Option<String>,
+    /// A line from the control plane, such as a protocol version that will stop
+    /// being supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     /// True when the node is registered and holds a network map, which is
     /// when peers can be reached. The same test as `latchet status --ready`.
     pub ready: bool,
@@ -179,6 +211,10 @@ pub struct StatusView {
     /// TUN bridge details, when --tun is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tun: Option<TunView>,
+    /// How applications on this host reach the network, and why that differs
+    /// from what was asked for.
+    #[serde(default)]
+    pub access: AccessView,
     /// Ports and forwards the expose and forward commands saved, which the
     /// next start restores.
     #[serde(default, skip_serializing_if = "SavedPublications::is_empty")]
@@ -186,6 +222,45 @@ pub struct StatusView {
     /// The settings `latchet set` changes, once the node runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<crate::daemon::settings::SettingsView>,
+}
+
+/// How applications on this host reach the network.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessView {
+    /// What runs: `tun`, `local-proxy` or `none`.
+    pub mode: String,
+    /// What was asked for, in the same words.
+    pub wanted: String,
+    /// Why `mode` is not `wanted`: `no_free_block`, `no_permission` or
+    /// `device_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    /// The same reason as one sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The local proxy address applications use, when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_proxy: Option<String>,
+    /// With `no_free_block`: each candidate block and what takes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<String>,
+    /// What the user can do about the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl AccessView {
+    /// The line status shows when TUN mode was asked for and is off.
+    pub fn fallback_line(&self) -> Option<String> {
+        let reason = self.reason.as_deref()?;
+        let reason = reason.trim_end_matches('.');
+        Some(match &self.local_proxy {
+            Some(address) if self.mode == "local-proxy" => format!(
+                "TUN is off: {reason}. Apps reach the network through the local proxy at {address}."
+            ),
+            _ => format!("TUN is off: {reason}."),
+        })
+    }
 }
 
 /// One published port.
@@ -219,11 +294,11 @@ pub struct PeerView {
     pub key: String,
     /// Peer name.
     pub name: String,
-    /// Peer overlay address.
-    pub ip: String,
-    /// Peer derived IPv6 overlay address, when present in the network map.
+    /// Peer overlay IPv6 address.
+    pub ip6: String,
+    /// The local address this host gives the peer's name while TUN mode runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ip6: Option<String>,
+    pub tun_addr: Option<String>,
     /// Tags the network granted the peer.
     pub tags: Vec<String>,
     /// Whether the peer holds a control connection.
@@ -378,11 +453,14 @@ pub struct LocalProxyView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socks5_url: Option<String>,
     /// The documents of the port, by name.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub endpoints: std::collections::BTreeMap<String, String>,
     /// The DNS on the same address, when it runs.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<LocalDnsView>,
+    /// Outcome of configuring the system PAC URL in user mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy: Option<crate::sys::system_proxy::SystemProxyOutcome>,
 }
 
 /// The DNS of the local proxy.
@@ -442,6 +520,9 @@ pub struct EventView {
     /// Public source address, for an ingress event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// What happened, for an event of this host's TUN mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// The answer of the events command.
@@ -508,11 +589,8 @@ pub struct SelfView {
     pub key: String,
     /// Name.
     pub name: String,
-    /// Overlay address.
-    pub ip: String,
-    /// Derived IPv6 overlay address, when present in the network map.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ip6: Option<String>,
+    /// Overlay IPv6 address.
+    pub ip6: String,
     /// Tags.
     pub tags: Vec<String>,
     /// UNIX seconds when the node expires, or absent.
@@ -587,7 +665,6 @@ pub fn status_view(
         commit: Some(latchet_proto::naming::BUILD_COMMIT.to_owned()),
         node: node.node_id().to_hex(),
         name: status.name.as_ref().map(|name| name.as_str().to_owned()),
-        ip: status.ip.map(|ip| ip.to_string()),
         ip6: status.ip6.map(|ip6| ip6.to_string()),
         network: status.network.as_ref().map(|network| NetworkView {
             id: network.id.to_string(),
@@ -595,6 +672,7 @@ pub fn status_view(
         }),
         control: ControlView::from_state(&status.state),
         control_kx: status.control_kx.clone(),
+        notice: status.notice.clone(),
         ready: status.state.is_registered() && status.map_version > 0,
         map_version: status.map_version,
         peers: status.peers.len(),
@@ -609,13 +687,15 @@ pub fn status_view(
             .map(|route| route.name)
             .collect(),
         tun: tun.cloned(),
+        access: AccessView::default(),
         saved: publications.saved().clone(),
         settings: None,
     }
 }
 
-/// Builds the peer list of a running node.
-pub fn peer_views(node: &Node) -> Vec<PeerView> {
+/// Builds the peer list of a running node. `names` gives the local address of
+/// a peer's full name while TUN mode runs.
+pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> Vec<PeerView> {
     let status = node.status();
     let paths: std::collections::HashMap<_, _> = status
         .peers
@@ -641,8 +721,14 @@ pub fn peer_views(node: &Node) -> Vec<PeerView> {
             PeerView {
                 key: peer.key.to_hex(),
                 name: peer.name.as_str().to_owned(),
-                ip: peer.ip.to_string(),
-                ip6: peer.ip6.map(|ip6| ip6.to_string()),
+                ip6: peer.ip6.to_string(),
+                tun_addr: names.and_then(|names| {
+                    let full = peer
+                        .name
+                        .with_suffix(map.network.suffix.as_str())
+                        .to_ascii_lowercase();
+                    names.address_of(&full).map(|address| address.to_string())
+                }),
                 tags: peer
                     .tags
                     .iter()
@@ -667,7 +753,7 @@ pub fn peer_views(node: &Node) -> Vec<PeerView> {
 
 /// Builds the services view of a running node.
 pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
-    let peers = peer_views(node)
+    let peers = peer_views(node, None)
         .into_iter()
         .filter(|peer| !peer.services.is_empty())
         .map(|peer| PeerServicesView {
@@ -692,13 +778,13 @@ pub fn doctor_snapshot(
     socket: &str,
     publications: &Publications,
     tun: Option<&TunView>,
+    names: Option<&crate::tun_names::LocalNames>,
     started_unix: u64,
 ) -> DoctorSnapshot {
     let self_node = node.netmap().map(|map| SelfView {
         key: map.self_node.key.to_hex(),
         name: map.self_node.name.as_str().to_owned(),
-        ip: map.self_node.ip.to_string(),
-        ip6: map.self_node.ip6.map(|ip6| ip6.to_string()),
+        ip6: map.self_node.ip6.to_string(),
         tags: map
             .self_node
             .tags
@@ -746,7 +832,7 @@ pub fn doctor_snapshot(
         status: status_view(node, state_dir, socket, publications, tun, started_unix),
         self_node,
         relays,
-        peers: peer_views(node),
+        peers: peer_views(node, names),
         expose: publications.expose_views(),
         forward: publications.forward_views(),
         proxy: publications.proxy_view(),
@@ -770,24 +856,20 @@ pub fn doctor_snapshot(
     }
 }
 
-/// What TUN mode would find on this host. Only Unix hosts can be inspected.
-#[cfg(unix)]
+/// What TUN mode would find on this host; a host that cannot be inspected
+/// reports the check as not made.
 fn host_tun_check(node: &Node, state_dir: &Path) -> Option<TunChecks> {
     use latchet_tun::mapping::{FLOW_IDENTITY_CIDR, HOST_MAPPING_CIDR};
 
     Some(crate::tun_guard::preflight_report(
         node,
         control_host(state_dir).as_deref(),
+        state_dir,
         vec![
             (String::from("mapped host range"), HOST_MAPPING_CIDR),
             (String::from("flow identity range"), FLOW_IDENTITY_CIDR),
         ],
     ))
-}
-
-#[cfg(not(unix))]
-fn host_tun_check(_node: &Node, _state_dir: &Path) -> Option<TunChecks> {
-    None
 }
 
 /// The control plane host this state directory registered with.
@@ -812,4 +894,68 @@ fn allow_list(list: &latchet_proto::policy::AllowList) -> Vec<String> {
         .iter()
         .map(|spec| spec.to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    fn view(dns: &str, unused: Option<&str>) -> TunView {
+        let block = latchet_tun::LocalBlock::candidates()[0];
+        let mut view = TunView {
+            device: String::from("latchet0"),
+            local_block: block.to_string(),
+            dns_address: block.dns().to_string(),
+            ip6_prefix: None,
+            hosts_file: String::new(),
+            mode: String::from("system-stack"),
+            dns: dns.to_owned(),
+            dns_listen: None,
+            checks: Default::default(),
+            moves: Vec::new(),
+        };
+        view.checks.dns_unused = unused.map(str::to_owned);
+        view
+    }
+
+    /// A connection that another program's rule keeps out of the network's
+    /// domain is not reported as the connection.
+    #[test]
+    fn a_connection_left_out_by_another_rule_reads_as_hosts() {
+        let mut left_out = view(
+            "NRPT",
+            Some("NRPT rule .latchet.internal (local) keeps the network's domain"),
+        );
+        left_out.settle_dns();
+        assert_eq!(left_out.dns, "hosts");
+        let mut connected = view("NRPT", None);
+        connected.settle_dns();
+        assert_eq!(connected.dns, "NRPT");
+        let mut off = view("off", None);
+        off.settle_dns();
+        assert_eq!(off.dns, "off");
+        // Connected to systemd-resolved, which the C library does not ask.
+        let mut skipped = view("systemd-resolved", None);
+        skipped.checks.libc_skips_resolver = true;
+        skipped.settle_dns();
+        assert_eq!(skipped.dns, "hosts");
+        // The user fixed the resolver file after the last name update: the
+        // next look says so without a restart.
+        let mut fixed = view("systemd-resolved", None);
+        fixed.checks.libc_skips_resolver = true;
+        fixed.recheck_libc(&|| true);
+        fixed.settle_dns();
+        assert_eq!(fixed.dns, "systemd-resolved");
+        assert!(!fixed.checks.libc_skips_resolver);
+        // And the other way: it broke while the daemon ran.
+        let mut broken = view("systemd-resolved", None);
+        broken.recheck_libc(&|| false);
+        broken.settle_dns();
+        assert_eq!(broken.dns, "hosts");
+        // Another connection is not looked at.
+        let mut other = view("NRPT", None);
+        other.recheck_libc(&|| false);
+        other.settle_dns();
+        assert_eq!(other.dns, "NRPT");
+    }
 }

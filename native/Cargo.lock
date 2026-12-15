@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "latchet"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "latchet-core",
  "latchet-proto",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-audit"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "hex",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "clap",
@@ -437,11 +437,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "latchet-control"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "hex",
  "latchet-core",
@@ -458,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bytes",
@@ -486,8 +487,9 @@ dependencies = [
 
 [[package]]
 name = "latchet-ffi"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
+ "if-addrs",
  "latchet",
  "latchet-core",
  "latchet-proto",
@@ -500,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-policy"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "latchet-proto",
  "serde",
@@ -509,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-proto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64",
  "hex",
@@ -522,16 +524,17 @@ dependencies = [
 
 [[package]]
 name = "latchet-sys"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "latchet-tun"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "latchet-proto",
+ "ring",
  "smoltcp",
  "thiserror",
  "tokio",

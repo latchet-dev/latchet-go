@@ -53,7 +53,7 @@ type Peer struct {
 	Key  string   `json:"key"`
 	Name string   `json:"name"`
 	Tags []string `json:"tags"`
-	IP   string   `json:"ip"`
+	IP6  string   `json:"ip6"`
 }
 
 // ErrorObject is a failure as the node reports it, without the local status.
@@ -96,8 +96,8 @@ type Status struct {
 	NodeID string `json:"node_id"`
 	// Name is the name the network assigned, once registered.
 	Name string `json:"name"`
-	// IP is the overlay address assigned to this node.
-	IP string `json:"ip"`
+	// IP6 is this node's network address (IPv6), empty before registration.
+	IP6 string `json:"ip6"`
 	// Network is the network this node joined.
 	Network *Network `json:"network"`
 	// MapVersion is the version of the network map in force.
@@ -347,8 +347,8 @@ func (n *Node) forgetListener(listener *Listener) {
 
 // Dial opens a TCP connection to a port another member published.
 //
-// The target may be a member name, a name with the network suffix, a node id or
-// an overlay address. The context deadline bounds the dial; cancelling the
+// The target may be a member name, a name with the network suffix or a node id.
+// The context deadline bounds the dial; cancelling the
 // context closes the connection as soon as the dial completes.
 func (n *Node) Dial(ctx context.Context, target string, port uint16) (net.Conn, error) {
 	return n.dial(ctx, "", target, port)
@@ -377,7 +377,7 @@ func (n *Node) dial(ctx context.Context, router, target string, port uint16) (ne
 		return nil, err
 	}
 	if strings.TrimSpace(target) == "" {
-		return nil, invalidArgument("The target must not be empty.", "Pass a member name, a suffixed name, a node id or an overlay address.")
+		return nil, invalidArgument("The target must not be empty.", "Pass a member name, a suffixed name or a node id.")
 	}
 	if port == 0 {
 		return nil, invalidArgument("Port 0 is not a valid destination port.", "Pass a port between 1 and 65535.")

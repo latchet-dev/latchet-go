@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
@@ -18,10 +18,11 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use latchet_proto::control::{ConnectionEvent, EventResult, NetworkInfo, RegisterResult};
+use latchet_proto::control::{ConnectionEvent, EventResult, RegisterResult};
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
+use latchet_proto::netmap::Network;
 use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, Peer, RelayId, Service};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
@@ -265,33 +266,30 @@ pub struct Status {
     pub node_id: NodeId,
     /// The name the server assigned, once registered.
     pub name: Option<NodeName>,
-    /// The overlay address the server assigned, once registered.
-    pub ip: Option<Ipv4Addr>,
     /// The derived IPv6 overlay address, once a network map is applied.
     pub ip6: Option<std::net::Ipv6Addr>,
     /// The network this node joined, once registered.
-    pub network: Option<NetworkInfo>,
+    pub network: Option<Network>,
     /// Version of the network map in force, zero before the first map.
     pub map_version: u64,
     /// Key exchange group of the current control connection.
     pub control_kx: Option<String>,
+    /// A line from the control plane for the person running the node.
+    pub notice: Option<String>,
     /// Visible peers, in network map order.
     pub peers: Vec<PeerStatus>,
 }
 
 /// What a dial accepts as a destination.
 ///
-/// The three forms are the ones the protocol allows a node to be addressed by:
-/// its name in the network, its NodeId, or its overlay address. A name may be
-/// written with or without the network suffix.
+/// A node is addressed by its name in the network or by its NodeId. A name may
+/// be written with or without the network suffix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// A node name, with or without the network suffix.
     Name(String),
     /// A NodeId in its 64 character hexadecimal form.
     Key(NodeId),
-    /// An overlay IPv4 address.
-    Ip(Ipv4Addr),
 }
 
 impl Target {
@@ -334,12 +332,6 @@ impl Target {
                     Err(not_visible(&key.short()))
                 }
             }
-            Target::Ip(ip) => netmap
-                .peers
-                .iter()
-                .find(|peer| peer.ip == *ip)
-                .map(|peer| vec![peer.key])
-                .ok_or_else(|| not_visible(&ip.to_string())),
             Target::Name(text) => {
                 if text.len() > MAX_TARGET_NAME {
                     return Err(invalid_name(text));
@@ -376,7 +368,6 @@ impl Target {
         match self {
             Target::Name(name) => name.clone(),
             Target::Key(key) => key.to_hex(),
-            Target::Ip(ip) => ip.to_string(),
         }
     }
 }
@@ -392,9 +383,6 @@ impl From<String> for Target {
         if let Ok(key) = NodeId::from_hex(&text) {
             return Target::Key(key);
         }
-        if let Ok(ip) = text.parse::<Ipv4Addr>() {
-            return Target::Ip(ip);
-        }
         Target::Name(text)
     }
 }
@@ -402,12 +390,6 @@ impl From<String> for Target {
 impl From<NodeId> for Target {
     fn from(key: NodeId) -> Self {
         Target::Key(key)
-    }
-}
-
-impl From<Ipv4Addr> for Target {
-    fn from(ip: Ipv4Addr) -> Self {
-        Target::Ip(ip)
     }
 }
 
@@ -427,7 +409,7 @@ fn not_visible(what: &str) -> ErrorObject {
 fn invalid_name(text: &str) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::InvalidName,
-        format!("{text} is not a node name, a NodeId or an overlay address."),
+        format!("{text} is not a node name or a NodeId."),
     )
 }
 
@@ -622,8 +604,33 @@ impl fmt::Debug for WeakNode {
 /// The endpoint and server key a control connection needs, plus the token that
 /// may be needed for the first registration.
 struct Join {
-    endpoint: ControlEndpoint,
+    /// Every control endpoint of the network, the one that answered last first.
+    endpoints: Mutex<Vec<ControlEndpoint>>,
     token: Option<JoinToken>,
+}
+
+impl Join {
+    /// Replaces the list with the one the control plane sent, in its order.
+    ///
+    /// The endpoint that answered last stays first when the new list still has
+    /// it, so a reconnect does not go back to an address that is not answering.
+    fn replace(&self, list: Vec<ControlEndpoint>) {
+        let mut endpoints = lock(&self.endpoints);
+        let answered = endpoints.first().cloned();
+        let mut list = list;
+        if let Some(position) = answered.and_then(|at| list.iter().position(|e| *e == at)) {
+            list[..=position].rotate_right(1);
+        }
+        *endpoints = list;
+    }
+
+    /// Records the endpoint a registration went through as the first to try.
+    fn promote(&self, endpoint: &ControlEndpoint) {
+        let mut endpoints = lock(&self.endpoints);
+        if let Some(position) = endpoints.iter().position(|known| known == endpoint) {
+            endpoints[..=position].rotate_right(1);
+        }
+    }
 }
 
 struct Inner {
@@ -741,16 +748,6 @@ impl Inner {
         let _ = self.dirty_services.try_send(());
     }
 
-    fn peer_info(peer: &Peer) -> PeerInfo {
-        PeerInfo {
-            key: peer.key,
-            name: peer.name.clone(),
-            tags: peer.tags.clone(),
-            ip: peer.ip,
-            ip6: peer.ip6,
-        }
-    }
-
     /// Queues one connection event for the server and the application.
     fn record_event(&self, event: ConnectionEvent) {
         if self.reports.try_send(event.clone()).is_err() {
@@ -811,8 +808,8 @@ impl ServiceHost for ServiceNode {
         }
     }
 
-    fn overlay_ip(&self) -> Option<Ipv4Addr> {
-        self.node().ok()?.status().ip
+    fn overlay_ip6(&self) -> Option<Ipv6Addr> {
+        self.node().ok()?.status().ip6
     }
 
     fn record_udp_drop(&self, reason: UdpDropReason, peer: Option<NodeId>, port: Option<u16>) {
@@ -927,6 +924,7 @@ async fn forward_connection_events(
         };
         inner.record_event(ConnectionEvent {
             peer: NodeId::from_bytes(event.peer),
+            dir: event.dir,
             proto: event.proto,
             port: event.port,
             result,
@@ -1154,14 +1152,14 @@ impl Node {
         let (join, pinned_server_key) = match (&config.token, &saved) {
             (Some(token), _) => (
                 Join {
-                    endpoint: token.endpoint().clone(),
+                    endpoints: Mutex::new(token.endpoints()),
                     token: Some(token.without_lock_material()),
                 },
                 token.server_key(),
             ),
             (None, Some(saved)) => (
                 Join {
-                    endpoint: saved.endpoint()?,
+                    endpoints: Mutex::new(saved.endpoints()?),
                     token: None,
                 },
                 saved.server_key,
@@ -1249,7 +1247,8 @@ impl Node {
         ];
         lock(&node.inner.tasks).extend(tasks);
 
-        match tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready()).await {
+        let mut refused = None;
+        match tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await {
             Ok(Ok(())) => match node.start_network() {
                 Ok(()) => match node.start_gateway_if(wants_gateway) {
                     Ok(()) => Ok(node),
@@ -1269,16 +1268,7 @@ impl Node {
             }
             Err(_) => {
                 let _ = node.shutdown().await;
-                Err(ErrorObject::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "The node did not register within {} seconds.",
-                        STARTUP_TIMEOUT.as_secs()
-                    ),
-                )
-                .with_hint(
-                    "Check that the join key's control endpoint is reachable and that the key has not expired, then start the node again.",
-                ))
+                Err(startup_timeout_error(refused))
             }
         }
     }
@@ -1296,7 +1286,7 @@ impl Node {
     }
 
     /// The network this node joined, once registered.
-    pub fn network(&self) -> Option<NetworkInfo> {
+    pub fn network(&self) -> Option<Network> {
         read(&self.inner.registered)
             .as_ref()
             .map(|result| result.network.clone())
@@ -1315,7 +1305,7 @@ impl Node {
     /// The visible peers, in network map order.
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.netmap()
-            .map(|map| map.peers.iter().map(Inner::peer_info).collect())
+            .map(|map| map.peers.iter().map(PeerInfo::from_peer).collect())
             .unwrap_or_default()
     }
 
@@ -1374,14 +1364,14 @@ impl Node {
         let state = self.inner.connection.borrow().clone();
         let registered = read(&self.inner.registered).clone();
         let map = self.netmap();
-        let ip6 = map.as_ref().and_then(|map| map.self_node.ip6);
+        let ip6 = map.as_ref().map(|map| map.self_node.ip6);
         let session = read(&self.inner.network).clone();
         let peers = map
             .map(|map| {
                 map.peers
                     .iter()
                     .map(|peer| PeerStatus {
-                        peer: Inner::peer_info(peer),
+                        peer: PeerInfo::from_peer(peer),
                         online: peer.online,
                         paused: peer.paused,
                         path: self.path_info(peer.key),
@@ -1397,11 +1387,11 @@ impl Node {
             state,
             node_id: self.inner.node_id(),
             name: registered.as_ref().map(|result| result.name.clone()),
-            ip: registered.as_ref().map(|result| result.ip),
             ip6,
             network: registered.as_ref().map(|result| result.network.clone()),
             map_version: self.map_version(),
             control_kx: lock(&self.inner.control_kx).clone(),
+            notice: registered.as_ref().and_then(RegisterResult::display_notice),
             peers,
         }
     }
@@ -1765,7 +1755,7 @@ impl Node {
                 if let Some(lock) = write(&inner.lock).as_mut() {
                     lock.warn_if_policy_expiring(unix_now());
                 }
-                let snapshot = (path.candidates(), path.home_relay());
+                let snapshot = (path.candidates().await, path.home_relay());
                 if published.as_ref() != Some(&snapshot) {
                     if let Some(handle) = inner.control_handle() {
                         match handle
@@ -2139,6 +2129,12 @@ impl Node {
         self.netmap()
             .and_then(|map| map.self_node.routes_out.clone())
             .unwrap_or_default()
+    }
+
+    /// The directory this node keeps its state in, or `None` for a node that
+    /// only lives in memory.
+    pub fn state_dir(&self) -> Option<&std::path::Path> {
+        self.inner.location.path()
     }
 
     /// True when this node serves routed requests.
@@ -2595,6 +2591,16 @@ impl Node {
         if let Some(handle) = handle {
             handle.shutdown();
         }
+        // The node's own loops end before the path closes: the endpoint
+        // publisher reads the host through the path, and a read that finished
+        // after close() would look like a network change and start the relay
+        // clients again. The session has drained and the control connection
+        // has shut down above, so these loops have no work left that matters
+        // after the stop.
+        let tasks: Vec<JoinHandle<()>> = lock(&self.inner.tasks).drain(..).collect();
+        for task in tasks {
+            task.abort();
+        }
         let path_shutdown = read(&self.inner.path_shutdown).clone();
         if let Some(shutdown) = path_shutdown.as_ref() {
             shutdown.send_replace(true);
@@ -2614,10 +2620,6 @@ impl Node {
             gateway.shutdown();
         }
         self.inner.connection.send_replace(ConnectionState::Stopped);
-        let tasks: Vec<JoinHandle<()>> = lock(&self.inner.tasks).drain(..).collect();
-        for task in tasks {
-            task.abort();
-        }
         if logout {
             logout_result
         } else {
@@ -2626,7 +2628,10 @@ impl Node {
     }
 
     /// Waits until the node is registered and a network map is in force.
-    async fn wait_ready(&self) -> Result<(), ErrorObject> {
+    /// Waits until the node registered and applied its first map. `refused`
+    /// keeps the code the control plane gave for the last refused attempt, so a
+    /// start that runs out of time can say why.
+    async fn wait_ready(&self, refused: &mut Option<ErrorCode>) -> Result<(), ErrorObject> {
         let mut states = self.inner.connection.subscribe();
         loop {
             let state = states.borrow_and_update().clone();
@@ -2634,9 +2639,8 @@ impl Node {
                 ConnectionState::Registered => break,
                 ConnectionState::Failed(error) => return Err(error),
                 ConnectionState::Stopped => return Err(stopped_before_ready()),
-                ConnectionState::Connecting
-                | ConnectionState::Reconnecting { .. }
-                | ConnectionState::Paused => {}
+                ConnectionState::Reconnecting { code, .. } => *refused = code,
+                ConnectionState::Connecting | ConnectionState::Paused => {}
             }
             if states.changed().await.is_err() {
                 return Err(stopped_before_ready());
@@ -2656,6 +2660,35 @@ impl Node {
             }
         }
     }
+}
+
+/// The error a start reports when the node did not register in time, given
+/// the code of the last attempt that failed.
+///
+/// A refusal the control plane reported says more than the deadline: a
+/// registration refused for the rate of its source address needs waiting, not
+/// a check of the join key or the network.
+fn startup_timeout_error(last: Option<ErrorCode>) -> ErrorObject {
+    if last == Some(ErrorCode::RateLimited) {
+        return ErrorObject::new(
+            ErrorCode::RateLimited,
+            format!(
+                "The node did not register within {} seconds: the control plane refused it because too many registrations came from this address in the last minute.",
+                STARTUP_TIMEOUT.as_secs()
+            ),
+        )
+        .with_hint("Wait a minute and start the node again.");
+    }
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        format!(
+            "The node did not register within {} seconds.",
+            STARTUP_TIMEOUT.as_secs()
+        ),
+    )
+    .with_hint(
+        "Check that the join key's control endpoint is reachable and that the key has not expired, then start the node again.",
+    )
 }
 
 fn stopped_before_ready() -> ErrorObject {
@@ -2715,6 +2748,7 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
         }
         match event {
             ControlEvent::State(state) => on_control_state(&inner, state),
+            ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
             ControlEvent::Identity(result) => {
                 if let Err(error) = on_registered(&inner, &result) {
                     if let Some(admission) = &inner.session_admission {
@@ -2792,12 +2826,28 @@ fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
 }
 
 fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
+    if let Some(list) = result.control_endpoint_list() {
+        inner.join.replace(list);
+    }
     let mut state = NodeState::from_registration(
         inner.node_id(),
         inner.server_keys.pinned(),
         result,
-        &inner.join.endpoint,
+        &lock(&inner.join.endpoints),
     );
+    // Only the first registration of a new identity asks for a name, and a
+    // network that is not locked may hand out another one when it is taken.
+    if inner.initial_secret && read(&inner.registered).is_none() {
+        if let Some(requested) = &inner.requested_name {
+            if *requested != result.name {
+                warn!(
+                    requested = %requested,
+                    assigned = %result.name,
+                    "the control plane assigned a different node name than the one requested"
+                );
+            }
+        }
+    }
     state.lock_required = inner.session_admission.is_some();
     if let Err(error) = state::save(&inner.location, &state) {
         if state.lock_required {
@@ -2940,12 +2990,24 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
                 config.join_secret = None;
                 config
             }
-            (None, _) => ControlConfig::from_saved(
-                inner.join.endpoint.clone(),
-                inner.server_keys.pinned(),
-                inner.identity.clone(),
-            ),
+            (None, _) => {
+                let mut endpoints = lock(&inner.join.endpoints).clone();
+                let first = endpoints.remove(0);
+                ControlConfig::from_saved(
+                    first,
+                    endpoints,
+                    inner.server_keys.pinned(),
+                    inner.identity.clone(),
+                )
+            }
         };
+        {
+            // The endpoint that answered last goes first, whether the node
+            // holds its join key or only its saved state.
+            let mut endpoints = lock(&inner.join.endpoints).clone();
+            config.endpoint = endpoints.remove(0);
+            config.additional_endpoints = endpoints;
+        }
         // The node's trust state is shared with the client: pinning the announced
         // next key must be visible to the path layer at once.
         config = config.with_server_keys(Arc::clone(&inner.server_keys));
@@ -3157,4 +3219,83 @@ pub fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(text: &str) -> ControlEndpoint {
+        ControlEndpoint::parse(text).expect("endpoint")
+    }
+
+    #[test]
+    fn the_endpoint_that_answered_moves_to_the_front_and_the_rest_keep_their_order() {
+        let join = Join {
+            endpoints: Mutex::new(vec![
+                endpoint("a.example:7300"),
+                endpoint("b.example:7300"),
+                endpoint("c.example:7300"),
+            ]),
+            token: None,
+        };
+        let order = |join: &Join| {
+            lock(&join.endpoints)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        join.promote(&endpoint("c.example:7300"));
+        assert_eq!(
+            order(&join),
+            ["c.example:7300", "a.example:7300", "b.example:7300"]
+        );
+        join.promote(&endpoint("c.example:7300"));
+        assert_eq!(
+            order(&join),
+            ["c.example:7300", "a.example:7300", "b.example:7300"]
+        );
+        // An address the list does not know is not added by a registration.
+        join.promote(&endpoint("z.example:7300"));
+        assert_eq!(order(&join).len(), 3);
+    }
+
+    #[test]
+    fn a_start_refused_for_the_registration_rate_says_so() {
+        let refused = startup_timeout_error(Some(ErrorCode::RateLimited));
+        assert_eq!(refused.code, ErrorCode::RateLimited);
+        assert!(refused.message.contains("too many registrations"));
+        assert!(!refused.hint.contains("join key"));
+        for other in [None, Some(ErrorCode::ControlUnavailable)] {
+            assert_eq!(startup_timeout_error(other).code, ErrorCode::Timeout);
+        }
+    }
+
+    #[test]
+    fn a_list_from_the_server_replaces_the_saved_one_and_keeps_the_answering_endpoint_first() {
+        let join = Join {
+            endpoints: Mutex::new(vec![endpoint("b.example:7300"), endpoint("a.example:7300")]),
+            token: None,
+        };
+        join.replace(vec![
+            endpoint("a.example:7300"),
+            endpoint("b.example:7300"),
+            endpoint("c.example:7300"),
+        ]);
+        let order: Vec<String> = lock(&join.endpoints)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            order,
+            ["b.example:7300", "a.example:7300", "c.example:7300"]
+        );
+        // An endpoint the server dropped is not kept.
+        join.replace(vec![endpoint("c.example:7300")]);
+        let order: Vec<String> = lock(&join.endpoints)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(order, ["c.example:7300"]);
+    }
 }

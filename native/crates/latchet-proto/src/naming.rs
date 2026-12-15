@@ -2,13 +2,12 @@
 
 use std::net::Ipv4Addr;
 
-/// Reserved overlay address that answers DNS queries in system level access
-/// mode.
+/// The offset of the address that answers DNS queries in system level access
+/// mode, as it sits in the default local block.
 ///
 /// The host sends queries for the network suffix to this address and routes it
-/// into the virtual interface, so the address is answered locally and never
-/// assigned to a node. It sits at the top of the default overlay range, which the
-/// address pool fills from the bottom.
+/// into the virtual interface, so the address is answered locally. Only its
+/// offset inside the chosen block is fixed.
 pub const DNS_OVERLAY_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 53);
 
 /// The address the local proxy's DNS gives for a private name when TUN mode is
@@ -16,21 +15,43 @@ pub const DNS_OVERLAY_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 53);
 ///
 /// No route leads to it, so a program that connects to it by address instead of
 /// asking the proxy by name reaches nothing; the private network is reached
-/// through the proxy, by name. It is in the unassigned top of the default
-/// overlay range, next to [DNS_OVERLAY_ADDR], and never assigned to a node.
+/// through the proxy, by name. It is next to [DNS_OVERLAY_ADDR].
 pub const LOCAL_PROXY_PLACEHOLDER_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 254);
 
-/// Reserved overlay subnet whose addresses represent relays in TUN
-/// traceroute replies. It sits inside the default overlay range and the node
-/// address pool never assigns from it.
+/// Subnet, in the default local block, whose addresses represent relays in TUN
+/// traceroute replies.
 pub const RELAY_ROUTE_IPV4_CIDR: &str = "100.127.0.0/24";
 
-/// Reserved overlay subnet the TUN mode draws its local-only addresses from:
-/// the top half of `100.127.0.0/16`. Names the resolver maps onto a route and
-/// the identities of rewritten connections live here, so the node address pool
-/// never assigns from it. It is not in `198.18.0.0/15`, which proxy tools use
-/// for their own fake addresses.
+/// Subnet TUN mode draws its local-only addresses from in the default local
+/// block: the top half of `100.127.0.0/16`. Names the resolver maps onto a
+/// route and the identities of rewritten connections live here. It is not in
+/// `198.18.0.0/15`, which proxy tools use for their own fake addresses.
 pub const MAPPED_IPV4_CIDR: &str = "100.127.128.0/17";
+
+/// The /16 blocks TUN mode can hold its local-only IPv4 addresses in, in order
+/// of preference. A node takes the first block that no route, interface
+/// address or firewall rule on the host already uses, and keeps it across
+/// restarts; another VPN or proxy tool on the same host then never has to give
+/// way. The proxy-tool ranges are candidates too: when such a tool runs, its
+/// routes rule them out.
+pub const LOCAL_BLOCK_CANDIDATES: [&str; 4] = [
+    "100.127.0.0/16",
+    "198.19.0.0/16",
+    "198.18.0.0/16",
+    "10.213.0.0/16",
+];
+
+/// The public name TUN mode looks up through the system resolver to find a DNS
+/// server that answers with fake-ip addresses: a router running a proxy tool
+/// in that mode hands out addresses in `198.18.0.0/15` for every public name
+/// and routes them itself, so a block there would take the host's traffic.
+pub const FAKE_IP_PROBE_NAME: &str = "example.com";
+
+/// Host part of the TUN adapter's own address inside the chosen local block.
+pub const LOCAL_BLOCK_SELF_HOST: [u8; 2] = [1, 1];
+
+/// Unique local IPv6 prefix TUN mode keeps for its own local-only use.
+pub const LOCAL_RESERVED_IPV6_CIDR: &str = "fd81:a0f3:8d5a::/48";
 
 /// True when `address` is in [MAPPED_IPV4_CIDR].
 pub fn is_mapped_range_address(address: Ipv4Addr) -> bool {
@@ -129,13 +150,11 @@ pub const CONTROL_ALPN: &[u8] = b"latchet-ctl/1";
 pub const RELAY_ALPN: &[u8] = b"latchet-relay/1";
 /// Wire protocol version. Both sides of a control connection must speak
 /// exactly this version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Control plane TCP port.
 pub const DEFAULT_CONTROL_PORT: u16 = 7300;
 /// Relay UDP and TCP port.
 pub const DEFAULT_RELAY_PORT: u16 = 7301;
-/// Address range used for TUN mode and hosts entries.
-pub const OVERLAY_IPV4_CIDR: &str = "100.64.0.0/10";
 /// Signature context for relay authentication.
 pub const RELAY_AUTH_CONTEXT: &[u8] = b"latchet-relay-auth";
 /// Signature context for a relay authentication reply.
@@ -154,6 +173,9 @@ pub const NODE_KEY_FILE: &str = "node.key";
 pub const STATE_FILE: &str = "state.json";
 /// Node preferences file name: what the local administrator switched on.
 pub const NODE_CONFIG_FILE: &str = "node-config.json";
+/// File that keeps which local address TUN mode gave each peer name, so a
+/// restart gives every name the same address.
+pub const LOCAL_NAMES_FILE: &str = "local-names.txt";
 /// File that holds the ports and forwards the `expose` and `forward` commands
 /// added, restored at the next start.
 pub const PUBLISHED_FILE: &str = "published.json";

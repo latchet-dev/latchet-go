@@ -36,6 +36,48 @@ use crate::tun::CommandRunner;
 /// The directory systemd-resolved publishes while it runs.
 pub const RESOLVED_RUN_DIR: &str = "/run/systemd/resolve";
 
+/// Something another program set up that covers one of our domains and that
+/// we left alone. The three parts become one note for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolverConflict {
+    /// Where it is: a link, a file or a rule source.
+    pub place: String,
+    /// What was done about it.
+    pub did: String,
+    /// What the user can do.
+    pub todo: String,
+}
+
+/// Empties the system's name cache so a name that was just added or removed
+/// takes effect at once.
+///
+/// Only macOS keeps a cache the hosts file and resolver files do not reach by
+/// themselves. A failure only costs the wait for the cache to expire, so it is
+/// logged and nothing more.
+pub fn flush_dns_cache() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    for (program, args) in [
+        ("/usr/bin/dscacheutil", &["-flushcache"][..]),
+        ("/usr/bin/killall", &["-HUP", "mDNSResponder"][..]),
+    ] {
+        let result = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match result {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                tracing::debug!(program, %status, "the system name cache was not flushed")
+            }
+            Err(error) => tracing::debug!(program, %error, "the system name cache was not flushed"),
+        }
+    }
+}
+
 /// One TUN device's configuration inside systemd-resolved.
 pub struct ResolvedLink {
     resolvectl: PathBuf,
@@ -55,22 +97,37 @@ impl std::fmt::Debug for ResolvedLink {
 impl ResolvedLink {
     /// The per-link resolver for `device`, when systemd-resolved is running.
     ///
-    /// The check is the one the plan names: the resolved runtime directory
-    /// exists and `resolvectl` is an executable on `PATH`. Nothing else is
-    /// probed and no D-Bus library is linked; `resolvectl` is the interface.
+    /// The resolved runtime directory exists, `resolvectl` is an executable on
+    /// `PATH`, and the service runs (see [resolved_running]).
+    ///
+    /// The directory and the command outlive a stopped service, and
+    /// `resolvectl` would start it through D-Bus activation, so neither says
+    /// the service runs. Its sockets are no proof either: newer systemd
+    /// versions create them ahead of the service, and connecting to one
+    /// activates it.
     pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<Self> {
         let program = find_executable("resolvectl")?;
-        Self::detect_with(Path::new(RESOLVED_RUN_DIR), &program, device, runner)
+        Self::detect_with(
+            Path::new(RESOLVED_RUN_DIR),
+            Path::new("/proc"),
+            &resolved_service_state,
+            &program,
+            device,
+            runner,
+        )
     }
 
-    /// Detection with explicit paths, so a test can build both outcomes.
+    /// Detection with explicit paths and service state, so a test can build
+    /// every outcome.
     pub fn detect_with(
         run_dir: &Path,
+        proc_dir: &Path,
+        service: &dyn Fn() -> Option<bool>,
         program: &Path,
         device: &str,
         runner: Arc<dyn CommandRunner>,
     ) -> Option<Self> {
-        if !run_dir.is_dir() || !is_executable(program) {
+        if !run_dir.is_dir() || !is_executable(program) || !resolved_running(service, proc_dir) {
             return None;
         }
         Some(Self {
@@ -149,6 +206,21 @@ impl ResolvedLink {
         self.run(&[String::from("revert"), self.device.clone()])
     }
 
+    /// The other links that already route one of the search domains.
+    ///
+    /// systemd-resolved asks every link that routes a domain, so our link
+    /// still works next to them; this only names them for the user when the
+    /// names do not resolve after all. Nothing about them is changed.
+    pub fn conflicts(&self, domains: &Domains) -> Vec<ResolverConflict> {
+        let program = self.resolvectl.to_string_lossy();
+        match self.runner.run(program.as_ref(), &[String::from("domain")]) {
+            Ok(output) if output.success => {
+                foreign_links(&output.stdout, &self.device, &domains.search)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn run(&self, args: &[String]) -> io::Result<()> {
         let program = self.resolvectl.to_string_lossy();
         let output = self.runner.run(program.as_ref(), args)?;
@@ -163,11 +235,252 @@ impl ResolvedLink {
     }
 }
 
-/// Picks the first connection the machine offers, in the fixed order.
-pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<crate::tun::Resolver> {
-    use crate::tun::Resolver;
+/// The links other than `own` that list one of `search` among their domains,
+/// from the output of `resolvectl domain`: one `Link <n> (<name>): <domains>`
+/// line per link.
+fn foreign_links(text: &str, own: &str, search: &[String]) -> Vec<ResolverConflict> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("Link ") else {
+            continue;
+        };
+        let Some((head, domains)) = rest.split_once("):") else {
+            continue;
+        };
+        let Some((_, name)) = head.split_once(" (") else {
+            continue;
+        };
+        if name == own {
+            continue;
+        }
+        let taken = domains
+            .split_whitespace()
+            .map(|domain| domain.trim_start_matches('~').to_ascii_lowercase())
+            .find(|domain| {
+                search
+                    .iter()
+                    .any(|wanted| wanted.eq_ignore_ascii_case(domain))
+            });
+        if let Some(domain) = taken {
+            found.push(ResolverConflict {
+                place: format!("link {name}"),
+                did: String::from("Latchet set up its own link and left this one as it is."),
+                todo: format!("Remove {domain} from the domains of link {name}."),
+            });
+        }
+    }
+    found
+}
+
+/// Removes the per-domain resolver settings a killed run of instance
+/// `instance` left behind, and nothing of another instance or program; reports
+/// whether there were any. The resolver file of `--dns=resolv-conf` is restored
+/// elsewhere, through its backup.
+pub fn remove_stale_own(instance: &str) -> io::Result<bool> {
+    if cfg!(windows) {
+        return crate::sys::nrpt::remove_stale_own(
+            &crate::tun::SystemRunner,
+            &crate::sys::tun::powershell(),
+            instance,
+        );
+    }
     if cfg!(target_os = "macos") {
-        return Some(Resolver::Directory(ResolverDir::new(MACOS_RESOLVER_DIR)));
+        return ResolverDir::new(MACOS_RESOLVER_DIR)
+            .with_instance(instance)
+            .remove_stale_own();
+    }
+    Ok(false)
+}
+
+/// The file in the state directory that says a TUN run of this node may have
+/// set resolver settings that only a command can read back: the NRPT rules of
+/// Windows, where looking for them starts PowerShell.
+const SETTINGS_MARK: &str = "resolver-settings";
+
+/// Notes in the state directory that a TUN run sets per-domain resolver
+/// settings, before it sets any, so a start without TUN after a killed run
+/// knows to look for them.
+pub fn note_settings(state_dir: &Path) {
+    write_mark(cfg!(windows), state_dir);
+}
+
+fn write_mark(needs_mark: bool, state_dir: &Path) {
+    if needs_mark {
+        let _ = std::fs::write(state_dir.join(SETTINGS_MARK), b"");
+    }
+}
+
+/// For any start: removes the per-domain resolver settings of
+/// instance `instance` a killed TUN run left behind, and reports whether there
+/// were any, whether or not this run uses TUN. macOS reads its resolver directory, which costs nothing; Windows
+/// looks only when the state directory says a TUN run set rules.
+pub fn remove_stale_own_at_start(instance: &str, state_dir: &Path) -> io::Result<bool> {
+    stale_own_after_mark(cfg!(windows), state_dir, || remove_stale_own(instance))
+}
+
+fn stale_own_after_mark(
+    needs_mark: bool,
+    state_dir: &Path,
+    remove: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    let mark = state_dir.join(SETTINGS_MARK);
+    if needs_mark && !mark.exists() {
+        return Ok(false);
+    }
+    let removed = remove()?;
+    let _ = std::fs::remove_file(mark);
+    Ok(removed)
+}
+
+/// What the service manager says about `systemd-resolved.service`: `Some` when
+/// it answered, `None` when it cannot be asked (no `systemctl`, or systemd is
+/// not this machine's init, as in many containers).
+///
+/// `is-active` only reads the manager's state, so unlike `resolvectl` or a
+/// connection to a resolved socket it cannot start the service.
+pub fn resolved_service_state() -> Option<bool> {
+    let status = crate::sys::tool::command("systemctl")
+        .args(["is-active", "--quiet", "systemd-resolved.service"])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    service_state_from_code(status.code())
+}
+
+/// 0 is active; 3 (inactive, failed) and 4 (no such unit) say it does not run.
+/// Anything else, including "cannot connect to the manager", is no answer.
+fn service_state_from_code(code: Option<i32>) -> Option<bool> {
+    match code? {
+        0 => Some(true),
+        3 | 4 => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `systemd-resolved` runs on this machine.
+///
+/// The service manager is asked first (`service`). Without an answer the
+/// process list under `proc_dir` decides, counting only processes of this
+/// process's own PID namespace that are not zombies: a container's resolved is
+/// visible in the host's `/proc` and is not the host's. Where `/proc` cannot be
+/// read, or hides the resolved user's processes (`hidepid`), the answer is
+/// "not running", so the hosts file names the peers rather than a resolver
+/// that may not be there being started.
+pub fn resolved_running(service: &dyn Fn() -> Option<bool>, proc_dir: &Path) -> bool {
+    service().unwrap_or_else(|| resolved_process_running(proc_dir))
+}
+
+/// Whether a `systemd-resolved` process of this PID namespace exists, from the
+/// process list under `proc_dir`. The kernel cuts a process name at 15
+/// characters, so the name reads `systemd-resolve`.
+fn resolved_process_running(proc_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_dir) else {
+        return false;
+    };
+    let own_namespace = std::fs::read_link(proc_dir.join("self/ns/pid")).ok();
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|name| name.trim_end() == "systemd-resolve")
+        })
+        .filter(|entry| {
+            // A namespace that cannot be read on either side is not held
+            // against the process.
+            match (
+                &own_namespace,
+                std::fs::read_link(entry.path().join("ns/pid")).ok(),
+            ) {
+                (Some(own), Some(theirs)) => *own == theirs,
+                _ => true,
+            }
+        })
+        .any(|entry| {
+            std::fs::read_to_string(entry.path().join("stat"))
+                .map(|stat| process_state(&stat) != Some('Z'))
+                .unwrap_or(true)
+        })
+}
+
+/// The state letter of `/proc/<pid>/stat`: the field after the command name,
+/// which is in parentheses and may itself contain parentheses.
+fn process_state(stat: &str) -> Option<char> {
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+/// Where the C library reads the order of its name sources.
+pub const NSSWITCH_PATH: &str = "/etc/nsswitch.conf";
+/// The addresses of systemd-resolved's stub listeners: the one that answers
+/// and, since systemd 253, the one that passes queries on unchanged.
+const RESOLVED_STUBS: [&str; 2] = ["127.0.0.53", "127.0.0.54"];
+
+/// Whether programs that use the C library's name lookup reach systemd-resolved
+/// on this machine: the first server in the resolver file is a stub listener,
+/// or the `hosts` line of `nsswitch.conf` has the `resolve` module. A resolver
+/// file that lists the upstream servers directly (the one resolved keeps for
+/// programs that read it themselves), or lists one before the stub, does
+/// neither: the library asks the first server that answers, and such programs
+/// never see the per-domain settings. A file that cannot be read is not held
+/// against the machine.
+pub fn libc_reaches_resolved(resolv_conf: &Path, nsswitch: &Path) -> bool {
+    let Ok(resolv) = std::fs::read_to_string(resolv_conf) else {
+        return true;
+    };
+    let first_server = resolv.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("nameserver") {
+            words.next()
+        } else {
+            None
+        }
+    });
+    if first_server.is_some_and(|server| RESOLVED_STUBS.contains(&server)) {
+        return true;
+    }
+    let text = std::fs::read_to_string(nsswitch).unwrap_or_default();
+    // A trailing backslash continues the line.
+    text.replace("\\\n", " ")
+        .lines()
+        .filter_map(|line| line.split('#').next())
+        .filter_map(|line| line.trim().strip_prefix("hosts:"))
+        .any(|sources| {
+            sources
+                .split_whitespace()
+                .any(|word| word == "resolve" || word.starts_with("resolve["))
+        })
+}
+
+/// [libc_reaches_resolved] for the files of this machine.
+pub fn libc_reaches_resolved_now() -> bool {
+    libc_reaches_resolved(Path::new(crate::tun::RESOLV_PATH), Path::new(NSSWITCH_PATH))
+}
+
+/// Picks the first connection the machine offers, in the fixed order.
+pub fn detect(
+    device: &str,
+    instance: &str,
+    runner: Arc<dyn CommandRunner>,
+) -> Option<crate::tun::Resolver> {
+    use crate::tun::Resolver;
+    if cfg!(windows) {
+        return Some(Resolver::Nrpt(
+            crate::sys::nrpt::NrptRules::new(device, crate::sys::tun::powershell(), runner)
+                .with_instance(instance),
+        ));
+    }
+    if cfg!(target_os = "macos") {
+        return Some(Resolver::Directory(
+            ResolverDir::new(MACOS_RESOLVER_DIR).with_instance(instance),
+        ));
     }
     if let Some(link) = ResolvedLink::detect(device, Arc::clone(&runner)) {
         return Some(Resolver::Resolved(link));
@@ -180,13 +493,15 @@ pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<crate::tun
 
 /// Where macOS reads per-domain resolver files.
 pub const MACOS_RESOLVER_DIR: &str = "/etc/resolver";
-/// The first line of every resolver file this process writes; files without it
-/// belong to someone else and are never changed or removed.
-const RESOLVER_FILE_MARK: &str = "# latchet: managed resolver file, removed when latchet stops";
+/// What follows the tag in the first line of every resolver file this process
+/// writes; files without it belong to someone else and are never changed or
+/// removed.
+const RESOLVER_FILE_MARK: &str = "managed resolver file, removed when latchet stops";
 /// Most resolver files written; a map with more domains is cut at this many.
 const MAX_RESOLVER_FILES: usize = 256;
 
-/// Per-domain resolver files: `<dir>/<domain>` names the answerer.
+/// Per-domain resolver files: `<dir>/<domain>` names the answerer and, for the
+/// search domains, lists the domain itself as a search domain.
 ///
 /// macOS sends every query under a domain that has a file in `/etc/resolver`
 /// to the name servers in that file, and every other query to the machine's
@@ -196,12 +511,30 @@ const MAX_RESOLVER_FILES: usize = 256;
 #[derive(Debug)]
 pub struct ResolverDir {
     dir: PathBuf,
+    instance: String,
 }
 
 impl ResolverDir {
     /// The resolver files under `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            instance: String::new(),
+        }
+    }
+
+    /// Makes the files belong to one daemon: marked files of another daemon
+    /// are neither rewritten nor removed. Files of a version without tags are
+    /// still taken as this daemon's own leftovers.
+    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
+        self.instance = instance.into();
+        self
+    }
+
+    fn is_marked(&self, text: &str) -> bool {
+        let first = text.lines().next();
+        first == Some(crate::tun::mark(&self.instance, RESOLVER_FILE_MARK).as_str())
+            || first == Some(crate::tun::mark("", RESOLVER_FILE_MARK).as_str())
     }
 
     /// Writes one file per routed domain and removes marked files of domains
@@ -218,13 +551,36 @@ impl ResolverDir {
         }
         if !self.dir.is_dir() {
             std::fs::create_dir_all(&self.dir)?;
+            // mDNSResponder runs as another user and reads the directory, so
+            // it must not inherit a restrictive umask from the caller.
+            set_world_readable(&self.dir, 0o755)?;
         }
-        let content = format!("{RESOLVER_FILE_MARK}\nnameserver {resolver}\n");
+        let searched: Vec<String> = valid_domains(&domains.search)
+            .into_iter()
+            .map(|domain| domain.to_ascii_lowercase())
+            .collect();
         for domain in &wanted {
+            // A `search` line makes the system try `<name>.<domain>` for a
+            // single label such as `db`, the same as the Linux resolvers do.
+            // It sits in the file of the domain itself, so the lookup it
+            // causes is routed to the answerer and no other file is needed.
+            let mut content = format!(
+                "{}\nnameserver {resolver}\n",
+                crate::tun::mark(&self.instance, RESOLVER_FILE_MARK)
+            );
+            if searched.contains(domain) {
+                content.push_str(&format!("search {domain}\n"));
+            }
             let path = self.dir.join(domain);
+            // A link is somebody else's arrangement, and writing through a
+            // dangling one would create a file wherever it points.
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                tracing::warn!(file = %path.display(), "a resolver file of another program already covers this domain; it is left alone");
+                continue;
+            }
             match std::fs::read_to_string(&path) {
                 Ok(current) if current == content => continue,
-                Ok(current) if !is_marked(&current) => {
+                Ok(current) if !self.is_marked(&current) => {
                     tracing::warn!(file = %path.display(), "a resolver file of another program already covers this domain; it is left alone");
                     continue;
                 }
@@ -232,9 +588,7 @@ impl ResolverDir {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            // mDNSResponder reads the file as its own user, so it stays world
-            // readable (the umask of a root process leaves it 0644).
-            std::fs::write(&path, content.as_bytes())?;
+            write_world_readable(&path, content.as_bytes())?;
             changed = true;
         }
         Ok(changed)
@@ -243,6 +597,65 @@ impl ResolverDir {
     /// Removes every marked file.
     pub fn revert(&self) -> io::Result<()> {
         self.remove_except(&[]).map(|_| ())
+    }
+
+    /// Removes the files with this instance's own mark and no other: unlike
+    /// [ResolverDir::revert], untagged files of an older version are left too,
+    /// since a run that does not own the directory cannot tell whose they are.
+    pub fn remove_stale_own(&self) -> io::Result<bool> {
+        if self.instance.is_empty() {
+            return Ok(false);
+        }
+        let own = crate::tun::mark(&self.instance, RESOLVER_FILE_MARK);
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut changed = false;
+        for entry in entries.take(4 * MAX_RESOLVER_FILES).flatten() {
+            let path = entry.path();
+            // A link is somebody else's arrangement, whatever it points at.
+            if entry
+                .file_type()
+                .map(|kind| !kind.is_file())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let ours = std::fs::read_to_string(&path)
+                .map(|text| text.lines().next() == Some(own.as_str()))
+                .unwrap_or(false);
+            if ours {
+                std::fs::remove_file(&path)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The files of other programs that cover one of the search domains. They
+    /// are never changed; the names go through the hosts file instead.
+    pub fn conflicts(&self, domains: &Domains) -> Vec<ResolverConflict> {
+        let mut found = Vec::new();
+        for domain in valid_domains(&domains.search) {
+            let path = self.dir.join(domain.to_ascii_lowercase());
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if !self.is_marked(&text) {
+                found.push(ResolverConflict {
+                    place: path.display().to_string(),
+                    did: String::from(
+                        "Latchet left this file as it is and uses the hosts file for the names.",
+                    ),
+                    todo: format!(
+                        "Delete the file, or move it away so that Latchet can use {domain}."
+                    ),
+                });
+            }
+        }
+        found
     }
 
     fn remove_except(&self, keep: &[String]) -> io::Result<bool> {
@@ -259,7 +672,7 @@ impl ResolverDir {
             }
             let path = entry.path();
             let marked = std::fs::read_to_string(&path)
-                .map(|text| is_marked(&text))
+                .map(|text| self.is_marked(&text))
                 .unwrap_or(false);
             if marked {
                 std::fs::remove_file(&path)?;
@@ -270,8 +683,62 @@ impl ResolverDir {
     }
 }
 
-fn is_marked(text: &str) -> bool {
-    text.lines().next() == Some(RESOLVER_FILE_MARK)
+/// Sets the mode of a directory or file that other users must be able to read.
+#[cfg(unix)]
+fn set_world_readable(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_world_readable(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
+/// Replaces `path` with `content` in one step, readable by everyone.
+///
+/// mDNSResponder reads the file as its own user, so the mode is set to 0644
+/// whatever umask the process was started with. The content goes to a new
+/// file next to the target that is created exclusively and renamed over it, so
+/// nothing is written through a link that appeared in between.
+fn write_world_readable(path: &Path, content: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut attempt = 0;
+    let (temporary, mut file) = loop {
+        let name = format!(
+            ".latchet-{}-{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let candidate = directory.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 8 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let result = file
+        .write_all(content)
+        .and_then(|()| file.flush())
+        .and_then(|()| set_world_readable(&temporary, 0o644))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// The valid domains of a list, as text.
@@ -516,6 +983,12 @@ pub const OPENWRT_DNSMASQ_INIT: &str = "/etc/init.d/dnsmasq";
 
 const UCI_SERVER: &str = "dhcp.@dnsmasq[0].server";
 
+/// The domain and the address of a `/<domain>/<address>` server entry.
+fn split_entry(entry: &str) -> Option<(String, Ipv4Addr)> {
+    let (domain, address) = entry.strip_prefix('/')?.rsplit_once('/')?;
+    Some((domain.to_owned(), address.parse().ok()?))
+}
+
 impl DnsmasqLink {
     /// The configuration, when the machine is an OpenWrt router with `uci`.
     pub fn detect(runner: Arc<dyn CommandRunner>) -> Option<Self> {
@@ -556,7 +1029,8 @@ impl DnsmasqLink {
         if *added == wanted {
             return Ok(false);
         }
-        let mut changed = self.remove_entries(resolver, &mut added)?;
+        let domains: Vec<String> = valid_domains(&domains.route).into_iter().cloned().collect();
+        let mut changed = self.remove_entries(resolver, &domains, &mut added)?;
         for entry in &wanted {
             run_checked(
                 self.runner.as_ref(),
@@ -573,17 +1047,35 @@ impl DnsmasqLink {
         Ok(changed)
     }
 
-    /// Removes every entry that points at the answerer.
+    /// Removes every entry this link added, and every other one that points
+    /// at the answerer it wrote.
     pub fn revert(&self) -> io::Result<()> {
         let mut added = self.added.lock().unwrap_or_else(|p| p.into_inner());
-        let removed = self.remove_entries(latchet_proto::naming::DNS_OVERLAY_ADDR, &mut added)?;
+        let written: Vec<(String, Ipv4Addr)> = added
+            .iter()
+            .filter_map(|entry| split_entry(entry))
+            .collect();
+        let Some((_, resolver)) = written.first().cloned() else {
+            return Ok(());
+        };
+        let domains: Vec<String> = written.into_iter().map(|(domain, _)| domain).collect();
+        let removed = self.remove_entries(resolver, &domains, &mut added)?;
         if removed {
             self.commit_and_reload()?;
         }
         Ok(())
     }
 
-    fn remove_entries(&self, resolver: Ipv4Addr, added: &mut Vec<String>) -> io::Result<bool> {
+    /// Removes the entries that point at `resolver`, and those for one of
+    /// `domains` that point at the answerer of another candidate block: a run
+    /// that was killed on one block and starts on another leaves them behind.
+    /// Another daemon's entries for other domains are left alone.
+    fn remove_entries(
+        &self,
+        resolver: Ipv4Addr,
+        domains: &[String],
+        added: &mut Vec<String>,
+    ) -> io::Result<bool> {
         let listed = self.runner.run(
             &self.uci.to_string_lossy(),
             &[
@@ -592,11 +1084,22 @@ impl DnsmasqLink {
                 UCI_SERVER.to_owned(),
             ],
         )?;
-        let tail = format!("/{resolver}");
+        let answerers: Vec<Ipv4Addr> = latchet_tun::LocalBlock::candidates()
+            .into_iter()
+            .map(|block| block.dns())
+            .collect();
         let mut stale: Vec<String> = listed
             .stdout
             .split_whitespace()
-            .filter(|entry| entry.starts_with('/') && entry.ends_with(&tail))
+            .filter(|entry| {
+                split_entry(entry).is_some_and(|(domain, address)| {
+                    address == resolver
+                        || (answerers.contains(&address)
+                            && domains
+                                .iter()
+                                .any(|ours| ours.eq_ignore_ascii_case(&domain)))
+                })
+            })
             .map(str::to_owned)
             .collect();
         for entry in added.drain(..) {
@@ -631,12 +1134,13 @@ impl DnsmasqLink {
     }
 }
 
-/// Finds an executable on `PATH`.
+/// Finds a system tool, in the system directories before `PATH`.
 pub fn find_executable(program: &str) -> Option<PathBuf> {
-    find_in_path(program, env::var_os("PATH"))
+    crate::sys::tool::find(program)
 }
 
-fn find_in_path(program: &str, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+#[cfg_attr(windows, allow(dead_code))]
+pub(super) fn find_in_path(program: &str, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
     if program.contains('/') {
         let candidate = PathBuf::from(program);
         return is_executable(&candidate).then_some(candidate);
@@ -654,6 +1158,7 @@ fn find_in_path(program: &str, path: Option<std::ffi::OsString>) -> Option<PathB
 }
 
 /// True when the path is a regular file any user may execute.
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
@@ -662,9 +1167,60 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True when the path is a regular file. Windows has no execute bit, and the
+/// tools looked up here exist only on Linux.
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where looking costs a PowerShell run, the leftovers of a killed TUN
+    /// run are looked for only after a TUN run noted that it set some.
+    #[test]
+    fn stale_resolver_settings_are_looked_for_only_after_a_noted_run() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-settings-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("state directory");
+        let looked = std::cell::Cell::new(0);
+        let look = || {
+            looked.set(looked.get() + 1);
+            Ok(true)
+        };
+        assert!(!stale_own_after_mark(true, &dir, look).expect("not looked"));
+        assert_eq!(looked.get(), 0);
+        std::fs::write(dir.join(SETTINGS_MARK), b"").expect("mark");
+        assert!(stale_own_after_mark(true, &dir, look).expect("looked"));
+        assert_eq!(looked.get(), 1);
+        assert!(
+            !dir.join(SETTINGS_MARK).exists(),
+            "the mark goes with the leftovers"
+        );
+        assert!(!stale_own_after_mark(true, &dir, look).expect("not again"));
+        assert_eq!(looked.get(), 1);
+        // Where looking is cheap, it does not wait for a mark.
+        assert!(stale_own_after_mark(false, &dir, look).expect("looked"));
+        assert_eq!(looked.get(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mark is on disk before the first rule is written, so a run killed
+    /// right after that write is still looked for at the next start.
+    #[test]
+    fn the_settings_mark_is_written_where_looking_needs_it() {
+        let dir = std::env::temp_dir().join(format!("latchet-mark-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("state directory");
+        write_mark(false, &dir);
+        assert!(!dir.join(SETTINGS_MARK).exists());
+        write_mark(true, &dir);
+        assert!(dir.join(SETTINGS_MARK).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::sync::Mutex;
 
     fn resolver_dir(tag: &str) -> PathBuf {
@@ -700,9 +1256,20 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("corp.example")).expect("file");
         assert_eq!(
             text,
-            format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\n")
+            format!(
+                "{}\nnameserver 100.127.255.53\nsearch corp.example\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            )
         );
-        assert!(dir.join("db.example.org").is_file());
+        // Only the search domain carries a `search` line.
+        let other = std::fs::read_to_string(dir.join("db.example.org")).expect("file");
+        assert_eq!(
+            other,
+            format!(
+                "{}\nnameserver 100.127.255.53\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            )
+        );
         assert!(!files
             .write(answerer, &routed(&["corp.example", "db.example.org"]))
             .expect("rewrite"));
@@ -712,6 +1279,134 @@ mod tests {
         assert!(!dir.join("db.example.org").exists());
         files.revert().expect("revert");
         assert!(!dir.join("corp.example").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two daemons on one machine: each writes and removes only its own files,
+    /// and each cleans up the untagged files of an older version.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolver_file_is_world_readable_and_never_written_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = resolver_dir("mode");
+        let outside = resolver_dir("outside");
+        let files = ResolverDir::new(&dir);
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        files
+            .write(answerer, &routed(&["corp.example", "link.example"]))
+            .expect("write");
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o755);
+        assert_eq!(mode(&dir.join("corp.example")), 0o644);
+        assert!(std::fs::read_dir(&dir).expect("dir").all(|entry| !entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+
+        std::fs::remove_file(dir.join("link.example")).expect("remove");
+        std::os::unix::fs::symlink(&outside, dir.join("link.example")).expect("link");
+        files
+            .write(answerer, &routed(&["corp.example", "link.example"]))
+            .expect("write again");
+        assert!(!outside.exists(), "nothing is created behind the link");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A run that fell back removes the files its killed predecessor left.
+    /// Files of another daemon or program, untagged files and links stay.
+    #[test]
+    fn a_fallback_removes_only_the_resolver_files_of_its_own_instance() {
+        let dir = resolver_dir("stale-own");
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        let ours = ResolverDir::new(&dir).with_instance("aaaaaaaa");
+        let theirs = ResolverDir::new(&dir).with_instance("bbbbbbbb");
+        ours.write(answerer, &routed(&["one.example", "three.example"]))
+            .expect("ours");
+        theirs
+            .write(answerer, &routed(&["two.example"]))
+            .expect("theirs");
+        std::fs::write(
+            dir.join("old.example"),
+            format!(
+                "{}\nnameserver 100.127.255.53\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            ),
+        )
+        .expect("legacy");
+        std::fs::write(dir.join("vpn.example"), "nameserver 10.0.0.53\n").expect("foreign");
+        // Our mark, but a mark copied into a file further down is not ours.
+        std::fs::write(
+            dir.join("copied.example"),
+            format!(
+                "nameserver 10.0.0.53\n{}\n",
+                crate::tun::mark("aaaaaaaa", RESOLVER_FILE_MARK)
+            ),
+        )
+        .expect("copied");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("one.example"), dir.join("link.example"))
+            .expect("link");
+
+        assert!(ResolverDir::new(&dir)
+            .remove_stale_own()
+            .map(|changed| !changed)
+            .expect("untagged"));
+        assert!(ours.remove_stale_own().expect("removed"));
+        assert!(!dir.join("one.example").exists());
+        assert!(!dir.join("three.example").exists());
+        for kept in [
+            "two.example",
+            "old.example",
+            "vpn.example",
+            "copied.example",
+        ] {
+            assert!(dir.join(kept).is_file(), "{kept} was removed");
+        }
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(dir.join("link.example")).is_ok());
+        assert!(!ours.remove_stale_own().expect("nothing left"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resolver_dir_leaves_the_files_of_another_instance_alone() {
+        let dir = resolver_dir("instances");
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        let first = ResolverDir::new(&dir).with_instance("aaaaaaaa");
+        let second = ResolverDir::new(&dir).with_instance("bbbbbbbb");
+        first
+            .write(answerer, &routed(&["one.example"]))
+            .expect("first");
+        second
+            .write(answerer, &routed(&["two.example"]))
+            .expect("second");
+        // The second write did not remove the first one's file.
+        assert!(dir.join("one.example").is_file());
+        assert!(dir.join("two.example").is_file());
+        // A domain both want stays with the one that wrote it first.
+        second
+            .write(answerer, &routed(&["one.example"]))
+            .expect("same domain");
+        assert!(dir.join("one.example").is_file());
+        assert!(!dir.join("two.example").exists());
+        assert!(!second.conflicts(&routed(&["one.example"])).is_empty());
+        second.revert().expect("revert second");
+        assert!(dir.join("one.example").is_file());
+        // An untagged file of an older version is cleaned up by either.
+        std::fs::write(
+            dir.join("old.example"),
+            format!(
+                "{}\nnameserver 100.127.255.53\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            ),
+        )
+        .expect("legacy");
+        first.revert().expect("revert first");
+        assert!(!dir.join("one.example").exists());
+        assert!(!dir.join("old.example").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -725,7 +1420,10 @@ mod tests {
         std::fs::write(dir.join("corp.example"), "nameserver 10.0.0.53\n").expect("foreign");
         std::fs::write(
             dir.join("old.example"),
-            format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\n"),
+            format!(
+                "{}\nnameserver 100.127.255.53\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            ),
         )
         .expect("leftover");
         let files = ResolverDir::new(&dir);
@@ -798,6 +1496,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn temporary(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "latchet-resolved-{name}-{}-{}",
@@ -815,6 +1514,60 @@ mod tests {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
+    /// Debian's cloud image: the resolver file lists the uplink servers and
+    /// nsswitch has no `resolve`, so the C library never asks resolved.
+    #[cfg(unix)]
+    #[test]
+    fn the_c_library_reaches_resolved_through_the_stub_or_nss() {
+        let dir = temporary("libc");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let resolv = dir.join("resolv.conf");
+        let nss = dir.join("nsswitch.conf");
+        std::fs::write(&nss, "hosts: files myhostname dns\n").expect("nss");
+        std::fs::write(&resolv, "# uplink\nnameserver 10.0.2.3\nsearch lan\n").expect("resolv");
+        assert!(!libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 127.0.0.53\noptions edns0\n").expect("resolv");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv");
+        std::fs::write(
+            &nss,
+            "passwd: files\nhosts: mymachines resolve [!UNAVAIL=return] files dns\n",
+        )
+        .expect("nss");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        // A comment or another database does not count.
+        std::fs::write(
+            &nss,
+            "# hosts: resolve\nnetworks: resolve\nhosts: files dns\n",
+        )
+        .expect("nss");
+        assert!(!libc_reaches_resolved(&resolv, &nss));
+        // The stub of systemd 253 and later, and the bracket written tight.
+        std::fs::write(&resolv, "nameserver 127.0.0.54\n").expect("resolv");
+        std::fs::write(&nss, "hosts: files dns\n").expect("nss");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv");
+        std::fs::write(&nss, "hosts: files resolve[!UNAVAIL=return] dns\n").expect("nss");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        // A continued line.
+        std::fs::write(&nss, "hosts: files \\\n    resolve [!UNAVAIL=return] dns\n").expect("nss");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        // A server before the stub is asked first.
+        std::fs::write(&nss, "hosts: files dns\n").expect("nss");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\nnameserver 127.0.0.53\n").expect("resolv");
+        assert!(!libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 127.0.0.53\nnameserver 10.0.2.3\n").expect("resolv");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv");
+        // No nsswitch.conf: the library's default is files then dns.
+        assert!(!libc_reaches_resolved(&resolv, &dir.join("missing")));
+        // An unreadable resolver file is not held against the machine.
+        assert!(libc_reaches_resolved(&dir.join("missing"), &nss));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Execute bits exist on Unix only, where these tools live.
+    #[cfg(unix)]
     #[test]
     fn detection_needs_both_the_run_directory_and_the_command() {
         let dir = temporary("detect");
@@ -822,18 +1575,29 @@ mod tests {
         let program = dir.join("resolvectl");
         let runner: Arc<dyn CommandRunner> = Arc::new(RecordingRunner::default());
 
+        let proc_dir = dir.join("proc");
+        std::fs::create_dir_all(proc_dir.join("4242")).expect("proc");
+        std::fs::write(proc_dir.join("4242").join("comm"), "systemd-resolve\n").expect("comm");
         // No run directory yet.
         assert!(ResolvedLink::detect_with(
             &dir.join("missing"),
+            &proc_dir,
+            &|| None,
             &program,
             "latchet0",
             Arc::clone(&runner)
         )
         .is_none());
         // The directory exists but resolvectl is missing.
-        assert!(
-            ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner)).is_none()
-        );
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| None,
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
         // A plain file is not executable.
         std::fs::write(
             &program,
@@ -841,18 +1605,103 @@ mod tests {
 ",
         )
         .expect("program");
-        assert!(
-            ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner)).is_none()
-        );
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| None,
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
         // An executable in the directory is detected.
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let detected = ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner))
-            .expect("detect");
+        let detected = ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| None,
+            &program,
+            "latchet0",
+            Arc::clone(&runner),
+        )
+        .expect("detect");
         assert_eq!(detected.device(), "latchet0");
+        // The directory and the command are there but the service is stopped,
+        // as after `systemctl stop systemd-resolved`.
+        std::fs::write(proc_dir.join("4242").join("comm"), "sshd\n").expect("comm");
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| None,
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
+        assert!(!resolved_running(&|| None, &dir.join("missing")));
+        // The manager's answer wins over the process list in both directions.
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| Some(true),
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_some());
+        std::fs::write(proc_dir.join("4242").join("comm"), "systemd-resolve\n").expect("comm");
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| Some(false),
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn the_service_manager_exit_codes_mean_what_they_say() {
+        assert_eq!(service_state_from_code(Some(0)), Some(true));
+        assert_eq!(service_state_from_code(Some(3)), Some(false));
+        assert_eq!(service_state_from_code(Some(4)), Some(false));
+        // Cannot reach the manager (1), killed by a signal: no answer.
+        assert_eq!(service_state_from_code(Some(1)), None);
+        assert_eq!(service_state_from_code(None), None);
+    }
+
+    // Symlinks need Unix, where /proc is.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_list_skips_zombies_and_other_pid_namespaces() {
+        let dir = temporary("procscan");
+        let proc_dir = dir.join("proc");
+        let process = |pid: &str, comm: &str, state: &str, ns: &str| {
+            let at = proc_dir.join(pid);
+            std::fs::create_dir_all(at.join("ns")).expect("proc");
+            std::fs::write(at.join("comm"), format!("{comm}\n")).expect("comm");
+            std::fs::write(at.join("stat"), format!("{pid} ({comm} (x)) {state} 1 1 1"))
+                .expect("stat");
+            std::os::unix::fs::symlink(ns, at.join("ns/pid")).expect("ns");
+        };
+        std::fs::create_dir_all(proc_dir.join("self/ns")).expect("self");
+        std::os::unix::fs::symlink("pid:[100]", proc_dir.join("self/ns/pid")).expect("link");
+        // A container's resolved, a zombie, and another program.
+        process("10", "systemd-resolve", "S", "pid:[200]");
+        process("11", "systemd-resolve", "Z", "pid:[100]");
+        process("12", "sshd", "S", "pid:[100]");
+        assert!(!resolved_running(&|| None, &proc_dir));
+        process("13", "systemd-resolve", "S", "pid:[100]");
+        assert!(resolved_running(&|| None, &proc_dir));
+        assert_eq!(process_state("13 (a) b) S 1"), Some('S'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Execute bits exist on Unix only, where these tools live.
+    #[cfg(unix)]
     #[test]
     fn a_path_lookup_finds_an_executable_and_skips_the_rest() {
         let dir = temporary("path");
@@ -1067,6 +1916,67 @@ mod tests {
         );
     }
 
+    /// A run killed on one block leaves entries at that block's answerer; the
+    /// next run on another block removes them for its own domains, leaves the
+    /// entries of another daemon alone, and reverts only what it wrote.
+    #[cfg(unix)]
+    #[test]
+    fn openwrt_dnsmasq_cleans_up_entries_of_another_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temporary("dnsmasq-blocks");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (release, uci, init) = (
+            dir.join("openwrt_release"),
+            dir.join("uci"),
+            dir.join("dnsmasq"),
+        );
+        std::fs::write(&release, "DISTRIB_ID='OpenWrt'\n").expect("release");
+        std::fs::write(&init, "#!/bin/sh\n").expect("init");
+        std::fs::write(&uci, "#!/bin/sh\n").expect("uci");
+        std::fs::set_permissions(&uci, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let recording = Arc::new(RecordingRunner::default());
+        *recording.stdout.lock().expect("runner lock") = String::from(
+            "/latchet.internal/198.19.255.53 /other.internal/100.127.255.53 /lan/203.0.113.1",
+        );
+        let link = DnsmasqLink::detect_with(
+            &release,
+            &uci,
+            &init,
+            recording.clone() as Arc<dyn CommandRunner>,
+        )
+        .expect("openwrt");
+        let deleted = |from: usize| -> Vec<String> {
+            recording.calls()[from..]
+                .iter()
+                .filter(|(_, args)| args.first().is_some_and(|arg| arg == "del_list"))
+                .map(|(_, args)| args[1].clone())
+                .collect()
+        };
+        let ours = domains(&["latchet.internal"], &["latchet.internal"]);
+        link.write(Ipv4Addr::new(198, 18, 255, 53), &ours)
+            .expect("write");
+        assert_eq!(
+            deleted(0),
+            vec![String::from(
+                "dhcp.@dnsmasq[0].server=/latchet.internal/198.19.255.53"
+            )]
+        );
+        *recording.stdout.lock().expect("runner lock") = String::from(
+            "/latchet.internal/198.18.255.53 /other.internal/100.127.255.53 /lan/203.0.113.1",
+        );
+        let before = recording.calls().len();
+        link.revert().expect("revert");
+        assert_eq!(
+            deleted(before),
+            vec![String::from(
+                "dhcp.@dnsmasq[0].server=/latchet.internal/198.18.255.53"
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Execute bits exist on Unix only, where these tools live.
+    #[cfg(unix)]
     #[test]
     fn openwrt_dnsmasq_forwards_the_domains_and_cleans_up_after_itself() {
         use std::os::unix::fs::PermissionsExt;
@@ -1180,5 +2090,74 @@ mod tests {
             runner.calls(),
             vec![(String::from("resolvectl"), strings(&["revert", "latchet0"]))]
         );
+    }
+
+    /// Another link that routes the same domain is named, ours and links of
+    /// other domains are not, and nothing is changed on any of them.
+    #[test]
+    fn a_link_that_routes_the_same_domain_is_named() {
+        let runner = Arc::new(RecordingRunner::default());
+        *runner.stdout.lock().expect("runner lock") = String::from(
+            "Global:\nLink 2 (eth0): ~.\nLink 5 (corp0): ~latchet.internal corp.example\nLink 7 (latchet0): ~latchet.internal latchet.internal\nLink 9 (wg0): ~other.example\n",
+        );
+        let link = ResolvedLink::new(
+            "resolvectl",
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        );
+        let found = link.conflicts(&domains(&["latchet.internal"], &["latchet.internal"]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].place, "link corp0");
+        assert!(found[0].todo.contains("latchet.internal"), "{found:?}");
+        // Only a read: no command changes a link.
+        assert_eq!(
+            runner.calls(),
+            vec![(String::from("resolvectl"), strings(&["domain"]))]
+        );
+    }
+
+    /// A resolver file of another program for the suffix is not replaced and
+    /// is named; the reverse-zone file next to it is still ours, and stopping
+    /// removes only that one.
+    #[test]
+    fn a_foreign_suffix_file_is_kept_while_the_reverse_zone_file_is_written() {
+        let dir = resolver_dir("suffix");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let foreign = "nameserver 10.0.0.53\n";
+        std::fs::write(dir.join("latchet.internal"), foreign).expect("foreign");
+        let routed = Domains {
+            search: vec![String::from("latchet.internal")],
+            route: vec![
+                String::from("latchet.internal"),
+                String::from("127.100.in-addr.arpa"),
+            ],
+        };
+        let files = ResolverDir::new(&dir);
+        files
+            .write(Ipv4Addr::new(100, 127, 255, 53), &routed)
+            .expect("write");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("latchet.internal")).expect("foreign"),
+            foreign
+        );
+        let reverse = std::fs::read_to_string(dir.join("127.100.in-addr.arpa")).expect("reverse");
+        assert!(files.is_marked(&reverse), "{reverse}");
+        let found = files.conflicts(&routed);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].place.ends_with("latchet.internal"), "{found:?}");
+        files.revert().expect("revert");
+        assert!(!dir.join("127.100.in-addr.arpa").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("latchet.internal")).expect("foreign"),
+            foreign
+        );
+        // Our own file is not a conflict.
+        let _ = std::fs::remove_file(dir.join("latchet.internal"));
+        files
+            .write(Ipv4Addr::new(100, 127, 255, 53), &routed)
+            .expect("write");
+        assert!(files.conflicts(&routed).is_empty());
+        files.revert().expect("revert");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,7 +38,7 @@ use crate::sys::socket;
 /// other side could misread. The two sides have to agree exactly: there is no
 /// negotiation, because both are the same program and the fix for a mismatch
 /// is to restart the daemon with the installed binary.
-pub const LOCAL_PROTOCOL_VERSION: u32 = 1;
+pub const LOCAL_PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame either side accepts. The daemon refuses a larger frame and
 /// closes the connection instead of allocating what the length claims.
@@ -240,12 +240,12 @@ pub fn version_mismatch(peer: &str, theirs: Option<u32>) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::VersionUnsupported,
         format!(
-            "{peer} speaks {theirs} of the local protocol; this latchet {} speaks version {LOCAL_PROTOCOL_VERSION}.",
+            "{peer} speaks {theirs} of the local protocol, and this latchet {} speaks version {LOCAL_PROTOCOL_VERSION}. The daemon and the command are from different releases.",
             env!("CARGO_PKG_VERSION")
         ),
     )
     .with_hint(
-        "Restart the daemon with the installed binary: run latchet down, then latchet up (or restart the service).",
+        "Restart the daemon so it runs the installed release: restart its service (for example systemctl restart latchet), or end the old latchet process and start it again with latchet up. Running the installer again does this too.",
     )
 }
 
@@ -437,7 +437,22 @@ fn decode_response(body: &[u8]) -> Result<Response, ErrorObject> {
     serde_json::from_slice(body).map_err(|_| unreadable())
 }
 
+/// Explains that the state directory path leaves no room for the socket file.
+pub fn path_too_long_error(code: ErrorCode, state_dir: &Path, limit: usize) -> ErrorObject {
+    ErrorObject::new(
+        code,
+        format!(
+            "The state directory path {} is too long for the daemon socket (the limit is {limit} bytes including the socket file name).",
+            state_dir.display()
+        ),
+    )
+    .with_hint("Use a shorter --state-dir, for example one directly under your home directory.")
+}
+
 fn connect_error(state_dir: &Path, error: io::Error) -> ErrorObject {
+    if let Some(limit) = socket::path_over_limit(state_dir) {
+        return path_too_long_error(ErrorCode::NotRunning, state_dir, limit);
+    }
     let system_dir = crate::sys::state_dir::system_state_dir();
     match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
@@ -474,10 +489,14 @@ fn permission_denied_error(state_dir: &Path, system_dir: Option<&Path>) -> Error
 
 fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject {
     let message = format!("No daemon is running for {}.", state_dir.display());
+    let has_identity = state_dir.join("node.key").exists() || state_dir.join("state.json").exists();
     let hint = match system_dir {
         Some(sys) if state_dir != sys && crate::sys::state_dir::has_daemon_socket(sys) => format!(
             "Start one with latchet up, or omit --state-dir to use the system daemon at {}.",
             sys.display()
+        ),
+        _ if !has_identity => String::from(
+            "Run latchet login to sign in and start the node, or latchet up if you already have a join key.",
         ),
         _ => ErrorCode::NotRunning.hint().to_owned(),
     };
@@ -501,10 +520,10 @@ mod tests {
     /// and how to fix it.
     #[test]
     fn an_answer_in_another_version_is_reported_as_a_version_mismatch() {
-        let body = br#"{"v":2,"id":1,"result":{"new_shape":true},"extra":1}"#;
+        let body = br#"{"v":3,"id":1,"result":{"new_shape":true},"extra":1}"#;
         let error = decode_response(body).expect_err("another version must be refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
-        assert!(error.message.contains("version 2"), "{}", error.message);
+        assert!(error.message.contains("version 3"), "{}", error.message);
         assert!(
             error
                 .message
@@ -512,7 +531,14 @@ mod tests {
             "{}",
             error.message
         );
-        assert!(error.hint.contains("latchet down"), "{}", error.hint);
+        // The newer command cannot stop an older daemon, so the hint must not
+        // send the user to `latchet down`.
+        assert!(
+            error.hint.contains("systemctl restart latchet"),
+            "{}",
+            error.hint
+        );
+        assert!(!error.hint.contains("latchet down"), "{}", error.hint);
     }
 
     /// A daemon from before the version was stated answers without one.

@@ -1,16 +1,18 @@
 //! System-stack TUN wiring: device, routes, answerer and the rewrite engine.
 //!
-//! This is the Linux side of the system-stack termination mode. The device layer
-//! captures local applications' IPv4 traffic; [latchet_tun::rewrite] rewrites
+//! This is the Linux and macOS side of the system-stack termination mode. The
+//! device layer captures local applications' traffic to the local address
+//! block and the routed targets; [latchet_tun::rewrite] rewrites
 //! every TCP flow so the kernel's own TCP stack terminates it on a local
 //! listener, and this module bridges the accepted socket to the node. UDP and
 //! ICMP are handled by the engine directly.
 //!
 //! The device and the route table need root, exactly like the userspace TUN
-//! bridge. This module is compiled only on Unix and is not reachable on Windows.
+//! bridge. Windows does not start this mode (see `sys::tun::SYSTEM_STACK`).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,22 +23,22 @@ use tracing::{debug, info, warn};
 
 use latchet_core::node::{Node, NodeEvent};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::names::network_prefix;
-use latchet_proto::naming::{DNS_OVERLAY_ADDR, OVERLAY_IPV4_CIDR};
 use latchet_proto::policy::Proto;
-use latchet_tun::dns::{Records, Responder};
+use latchet_tun::dns::Responder;
 use latchet_tun::mapping::{
-    ipv4_route_targets, MappingTable, DEFAULT_MAPPING_TTL_MS, FLOW_IDENTITY_CIDR,
-    FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX, HOST_MAPPING_CIDR, HOST_MAPPING_IPV6_NET,
-    HOST_MAPPING_IPV6_PREFIX,
+    DEFAULT_MAPPING_CAPACITY, DEFAULT_MAPPING_TTL_MS, FLOW_IDENTITY_IPV6_NET,
+    FLOW_IDENTITY_IPV6_PREFIX, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX,
 };
 use latchet_tun::rewrite::PeerStream;
+use latchet_tun::LocalBlock;
 use latchet_tun::{
-    PeerFuture, RewriteConfig, RewriteHost, RewriteTarget, RewriteTerminator, UdpAssociation,
+    lock_responder, PeerFuture, RewriteConfig, RewriteHost, RewriteTarget, RewriteTerminator,
+    UdpAssociation,
 };
 
 use super::exit::ExitRules;
+use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::sys::tun::{TunConfig, TunDevice};
 use crate::tun::{
@@ -44,6 +46,7 @@ use crate::tun::{
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
+use crate::tun_names::{lock_files, LocalNames, NameFiles, NameSync};
 
 /// How often the engine is polled while flows are alive, in milliseconds.
 const POLL_TICK_MS: u64 = 5;
@@ -54,8 +57,10 @@ const IDLE_TICK_MS: u64 = 250;
 pub struct SystemBridge {
     shutdown: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
+    ended: watch::Receiver<bool>,
     view: TunView,
     checks: SharedChecks,
+    attachment: Attachment,
 }
 
 impl SystemBridge {
@@ -67,6 +72,15 @@ impl SystemBridge {
     /// The conflict checks status and doctor read.
     pub fn checks(&self) -> SharedChecks {
         Arc::clone(&self.checks)
+    }
+
+    pub(super) fn attachment(&self) -> &Attachment {
+        &self.attachment
+    }
+
+    /// Becomes `true` when the packet loop stopped and cleaned up.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        self.ended.clone()
     }
 
     /// Stops the bridge, waits for the packet loop and lets it clean up.
@@ -91,12 +105,13 @@ impl Drop for SystemBridge {
 struct Resources {
     /// Routes the bridge always needs.
     routes: Vec<RoutePlan>,
-    /// Routes that follow the network map: the peers and the route targets.
+    /// Routes that follow the network map: the route targets.
     map_routes: Vec<RoutePlan>,
     /// The exit node rules, with --exit-node.
     exit: Option<ExitRules>,
-    hosts: Option<HostsBlock>,
-    resolv: Option<Resolver>,
+    names: Arc<LocalNames>,
+    files: Arc<Mutex<NameFiles>>,
+    name_sync: NameSync,
     runner: Arc<dyn CommandRunner>,
     device: String,
     guard: Arc<TunGuard>,
@@ -109,6 +124,7 @@ struct Resources {
 impl Resources {
     fn cleanup(&mut self) {
         self.monitor.abort();
+        self.name_sync.stop();
         for listener in &self.listeners {
             listener.abort();
         }
@@ -120,53 +136,54 @@ impl Resources {
                 warn!(route = %plan.cidr(), %error, "a system-stack route could not be removed");
             }
         }
-        if let Some(hosts) = &self.hosts {
-            if let Err(error) = hosts.remove() {
-                warn!(%error, "the managed hosts block could not be removed");
-            }
-        }
-        if let Some(resolv) = &self.resolv {
-            if let Err(error) = resolv.remove() {
-                warn!(%error, "the managed resolver block could not be removed");
-            }
+        if let Err(error) = lock_files(&self.files).close() {
+            warn!(%error, "the managed host names or resolver configuration could not be removed");
         }
     }
 }
 
 /// Starts the system-stack bridge for a registered node.
 ///
-/// With `dns` the reserved answerer answers the network suffix and allocates
-/// addresses for route host names; the engine answers those datagrams in this
-/// process, so this mode needs no userspace TCP stack at all.
+/// The answerer answers the network suffix from the pinned table and allocates
+/// addresses for custom names and route host names; the engine answers those
+/// datagrams in this process, so this mode needs no userspace TCP stack at all.
 pub async fn start_system(
     node: Node,
-    address: Ipv4Addr,
-    settings: super::DnsSettings,
-    control_host: Option<String>,
-    exit_mark: Option<u32>,
-) -> Result<SystemBridge, ErrorObject> {
-    let (overlay, prefix_len) = overlay_network()?;
-    let mut options = TunOptions::new(address, overlay, prefix_len);
-    options.dns = settings.enabled;
-    options.dns_resolv_conf = settings.resolv_conf;
+    tun_settings: TunSettings,
+    given_up: &[latchet_tun::Blocked],
+) -> Result<SystemBridge, StartFailure> {
+    let TunSettings {
+        dns: settings,
+        control_host,
+        exit_mark,
+        state_dir,
+        ..
+    } = tun_settings;
     let dns = settings.enabled;
+    if let Some(state_dir) = state_dir.as_deref().filter(|_| dns) {
+        crate::sys::resolver::note_settings(state_dir);
+    }
     let guard = TunGuard::preflight(
         &node,
         GuardSpec {
-            mapping: vec![
-                (String::from("mapped host range"), HOST_MAPPING_CIDR),
-                (String::from("flow identity range"), FLOW_IDENTITY_CIDR),
-            ],
-            device: options.device_name.clone(),
-            resolv_conf: options.resolv_path.clone(),
+            device: String::from(tun::DEVICE_NAME),
+            resolv_conf: PathBuf::from(tun::RESOLV_PATH),
             control_host,
             dns,
+            state_dir: state_dir.clone(),
         },
+        given_up,
     )
     .await?;
+    let block = guard.block();
+    let mut options = TunOptions::new(block);
+    options.instance = tun::instance_tag(&guard.state_location());
+    options.dns = settings.enabled;
+    options.dns_resolv_conf = settings.resolv_conf;
+    options.state_dir = state_dir;
     let device = TunDevice::open(&TunConfig {
         name: options.device_name.clone(),
-        address,
+        address: block.self_addr(),
         mtu: options.mtu,
     })
     .map_err(|error| match error.kind() {
@@ -185,50 +202,59 @@ pub async fn start_system(
     })?;
     let device_name = device.name().to_owned();
     guard.set_device(&device_name);
-    info!(device = %device_name, "TUN device created for the system stack");
+    info!(device = %device_name, block = %block, "TUN device created for the system stack");
 
     let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
     let mut routes = Vec::new();
-    // The device has a host address only. Peers get one host route each as the
-    // map arrives; of the shared range Latchet routes only the relay hop
-    // addresses and its reserved blocks, never the rest of it.
-    let hop_route = RoutePlan::relay_hops(device_name.clone())?;
-    hop_route
-        .add(runner.as_ref())
-        .map_err(|error| route_error("install the relay hop route", error))?;
-    routes.push(hop_route);
-    // Both reserved ranges are routed into the device: one carries the mapped
-    // route host names, the other the fake identities the kernel replies are
-    // addressed to.
-    for (range, prefix) in [
-        (HOST_MAPPING_CIDR.network(), HOST_MAPPING_CIDR.prefix()),
-        (FLOW_IDENTITY_CIDR.network(), FLOW_IDENTITY_CIDR.prefix()),
-    ] {
-        if let Ok(plan) = RoutePlan::new(range, prefix, device_name.clone()) {
-            match plan.add(runner.as_ref()) {
-                Ok(()) => routes.push(plan),
-                Err(error) => {
-                    warn!(route = %plan.cidr(), %error, "a reserved range route could not be added")
-                }
-            }
+    // The whole block goes into the device in one route: the pinned peers, the
+    // mapped names, the identities the kernel replies to, the relay hops and the
+    // answerer. Nothing outside it is taken over.
+    let block_route = RoutePlan::block(block, device_name.clone())?
+        .with_rule_record(options.state_dir.as_deref());
+    if let Err(error) = block_route.add(runner.as_ref()) {
+        if error.kind() == io::ErrorKind::AddrInUse {
+            return Err(StartFailure::BlockTaken(latchet_tun::Blocked {
+                block,
+                reason: error.to_string(),
+            }));
         }
+        return Err(route_error("install the local address route", error).into());
     }
+    routes.push(block_route);
     let map = node.netmap();
     let mut address_v6 = None;
     let mut overlay6_cidr = None;
-    if let Some(map) = &map {
-        if let Some(v6) = map.self_node.ip6 {
+    let owner = tun::reserved_ipv6_owner(&device_name);
+    if let Some(owner) = &owner {
+        warn!(
+            device = %device_name,
+            %owner,
+            "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
+        );
+    }
+    if let Some(map) = map.as_ref().filter(|_| owner.is_none()) {
+        {
+            let v6 = map.self_node.ip6;
             let prefix_bytes = network_prefix(&map.network.id);
             let net6 = tun::overlay_v6_network(prefix_bytes);
-            match tun::configure_ipv6_address(runner.as_ref(), &device_name, v6, 48) {
+            match tun::configure_ipv6_address(
+                runner.as_ref(),
+                &device_name,
+                v6,
+                tun::OVERLAY_V6_PREFIX,
+            ) {
                 Ok(()) => {
+                    guard.set_ipv6(true);
                     address_v6 = Some(v6);
                     overlay6_cidr = Some(format!("{net6}/48"));
                     for (range6, prefix6) in [
                         (HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX),
                         (FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX),
                     ] {
-                        if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone()) {
+                        if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone())
+                            .map(RoutePlan::with_bypass_rule)
+                            .map(|plan| plan.with_rule_record(options.state_dir.as_deref()))
+                        {
                             match plan.add(runner.as_ref()) {
                                 Ok(()) => routes.push(plan),
                                 Err(error) => {
@@ -248,127 +274,106 @@ pub async fn start_system(
             }
         }
     }
-    let mut hosts = None;
-    let mut resolv = None;
-    let mut responder = None;
-    if dns {
-        // The resolver connection comes first: without one the answerer is
-        // not reachable from the system, so it gets no route and the hosts
-        // file carries the names instead.
+    let names = Arc::new(LocalNames::new(
+        block,
+        guard.seed(),
+        &guard.state_location(),
+        address_v6.is_some(),
+    ));
+    let responder = Arc::new(Mutex::new(Responder::for_block(
+        block,
+        DEFAULT_MAPPING_CAPACITY,
+        DEFAULT_MAPPING_TTL_MS,
+    )));
+    let resolver = if dns {
         let resolver = Resolver::for_options(&options, &device_name, Arc::clone(&runner));
         if resolver.is_none() {
             warn!(
                 "this machine has no per-domain resolver to connect the DNS answerer to; only the hosts file names the peers (use --dns=resolv-conf to rewrite the resolver file)"
             );
         }
-        if resolver.is_some() || settings.listen.is_some() || settings.local_proxy.is_some() {
-            let mapping = Arc::new(MappingTable::new(
-                HOST_MAPPING_CIDR,
-                latchet_tun::mapping::MAX_MAPPING_CAPACITY.min(256),
-                DEFAULT_MAPPING_TTL_MS,
-            ));
-            let mut answerer = Responder::new(DNS_OVERLAY_ADDR, mapping);
-            if let Some(map) = &map {
-                answerer.set_records(Records::from_netmap(map));
-            }
-            responder = Some(Arc::new(Mutex::new(answerer)));
-        }
-        if let Some(resolver) = resolver {
-            if let Ok(plan) = RoutePlan::new(DNS_OVERLAY_ADDR, 32, device_name.clone()) {
-                match plan.add(runner.as_ref()) {
-                    Ok(()) => routes.push(plan),
-                    Err(error) => {
-                        warn!(route = %plan.cidr(), %error, "the answerer route could not be added")
-                    }
-                }
-            }
-            let domains = map
-                .as_deref()
-                .map(|map| Records::from_netmap(map).domains())
-                .unwrap_or_default();
-            info!(
-                connection = resolver.kind(),
-                "the DNS answerer is connected to the system resolver"
-            );
-            if let Err(error) = resolver.write(DNS_OVERLAY_ADDR, &domains) {
-                resources_cleanup(&routes, runner.as_ref());
-                return Err(ErrorObject::new(
-                    ErrorCode::PermissionDenied,
-                    format!("The system resolver could not be updated: {error}."),
-                ));
-            }
-            resolv = Some(resolver);
-        }
+        resolver
+    } else {
+        None
+    };
+    // The hosts block is written on every system, also next to a resolver
+    // connection: it answers before any resolver does and names the peers when
+    // the resolver connection does not reach the answerer.
+    // A hosts file that cannot be written now stays in the name files: every
+    // later write tries again, and its failure is what tells the user which
+    // file is in the way.
+    let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
+    if let Err(error) = hosts.write(&[]) {
+        warn!(%error, "the managed hosts block could not be written");
     }
-    if resolv.is_none() {
-        let block = HostsBlock::new(options.hosts_path.clone());
-        let mut written = block.write(&[]).is_ok();
-        if written {
-            if let Some(map) = &map {
-                written = block.write(&tun::hosts_entries(map)).is_ok();
-            }
+    let hosts = Some(hosts);
+    let files = Arc::new(Mutex::new(NameFiles::new(hosts, resolver, block.dns())));
+    let initial = match &map {
+        Some(map) => {
+            let (records, set) = names.apply(map);
+            lock_responder(&responder).set_records(records);
+            set
         }
-        if written {
-            hosts = Some(block);
-        } else {
-            warn!("the managed hosts block could not be written");
-        }
+        None => Default::default(),
+    };
+    let dns_connection = lock_files(&files).resolver_kind();
+    if let Some(connection) = dns_connection {
+        info!(
+            connection,
+            "the DNS answerer is connected to the system resolver"
+        );
     }
-
-    // The containers of this host cannot see the resolver connection of the
-    // host, so the answerer is also served on one local address for them.
-    let mut listeners = Vec::new();
-    for listen in [settings.listen, settings.local_proxy]
-        .into_iter()
-        .flatten()
-    {
-        let Some(responder) = responder.as_ref() else {
-            continue;
-        };
-        match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
-            Ok(socket) => {
-                info!(%listen, "the DNS answerer is also served on this address");
-                listeners.push(tokio::spawn(serve_dns(socket, Arc::clone(responder))));
-            }
+    // A resolver that refuses the write does not stop the device: the hosts
+    // file still names the peers, and the failure is published as a note.
+    if let Err(error) = lock_files(&files).write(&initial) {
+        warn!(%error, "the system resolver could not be updated");
+    }
+    let listeners = if dns {
+        match super::serve_dns_on(&settings, &responder).await {
+            Ok(listeners) => listeners,
             Err(error) => {
-                for listener in &listeners {
-                    listener.abort();
-                }
+                let _ = lock_files(&files).close();
                 resources_cleanup(&routes, runner.as_ref());
-                return Err(ErrorObject::new(
-                    ErrorCode::IoError,
-                    format!("The DNS answerer cannot listen on {listen}: {error}."),
-                )
-                .with_hint(
-                    "Use an address of this host, and check that nothing else listens on the port.",
-                ));
+                return Err(error.into());
             }
         }
-    }
-    let mut config = RewriteConfig::new(address);
+    } else {
+        Vec::new()
+    };
+    let mut config = RewriteConfig::new(block.self_addr());
     config.mtu = options.mtu;
     config.nic_address_v6 = address_v6;
     config.listen_address_v6 = address_v6;
+    config.flow_identity_base = block.flow_identities().network();
+    config.flow_identity_prefix = block.flow_identities().prefix();
+    config.relay_hop_block = Some(block);
     let host = Arc::new(NodeRewriteHost {
         node: node.clone(),
-        responder: responder.clone(),
+        responder: Arc::clone(&responder),
+        names: Arc::clone(&names),
     });
     let engine = match RewriteTerminator::new(config, host, tokio::runtime::Handle::current()) {
         Ok(engine) => engine,
         Err(error) => {
+            for listener in listeners {
+                listener.abort();
+                let _ = listener.await;
+            }
+            let _ = lock_files(&files).close();
             resources_cleanup(&routes, runner.as_ref());
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
                 format!("TUN mode cannot use this configuration: {error}."),
-            ));
+            )
+            .into());
         }
     };
 
-    let dns_connection = resolv.as_ref().map(Resolver::kind);
     let view = TunView {
         device: device_name.clone(),
-        overlay: tun::overlay_range_text(node.network().map(|network| network.range), address),
-        overlay6: overlay6_cidr,
+        local_block: block.to_string(),
+        dns_address: block.dns().to_string(),
+        ip6_prefix: overlay6_cidr,
         hosts_file: options.hosts_path.display().to_string(),
         mode: String::from("system-stack"),
         dns: match (dns, dns_connection) {
@@ -376,54 +381,49 @@ pub async fn start_system(
             (true, None) => String::from("hosts"),
             (false, None) => String::from("off"),
         },
-        dns_listen: settings.listen.map(|listen| listen.to_string()),
+        dns_listen: settings
+            .listen
+            .filter(|_| dns)
+            .map(|listen| listen.to_string()),
         checks: TunChecks::default(),
+        moves: Vec::new(),
     };
     let checks = guard.checks();
+    lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(node.clone());
     let exit = exit_mark.map(|mark| ExitRules::new(&device_name, mark, runner.as_ref()));
+    let name_sync = NameSync::start(Arc::clone(&files), initial);
+    let attachment = Attachment::new(&guard, &names);
     let mut resources = Resources {
         routes,
         map_routes: Vec::new(),
         exit,
-        hosts,
-        resolv,
+        names,
+        files,
+        name_sync,
         runner: Arc::clone(&runner),
         device: device_name,
         guard,
         monitor,
         listeners,
     };
-    // The peers are routed before the bridge counts as started.
+    // The route targets are routed before the bridge counts as started.
     apply_map(&node, &responder, &mut resources);
+    resources.guard.keep_block();
     let (shutdown, shutdown_rx) = watch::channel(false);
-    let task = tokio::spawn(run(node, device, engine, responder, resources, shutdown_rx));
+    let (ended_tx, ended) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        run(node, device, engine, responder, resources, shutdown_rx).await;
+        ended_tx.send_replace(true);
+    });
     Ok(SystemBridge {
         shutdown,
         task: Mutex::new(Some(task)),
+        ended,
         view,
         checks,
+        attachment,
     })
-}
-
-/// Answers the datagrams that arrive on the extra DNS address.
-///
-/// The input is bounded by the answerer itself: a message larger than the
-/// classic DNS limit is dropped, and the answer is never larger than that limit.
-async fn serve_dns(socket: tokio::net::UdpSocket, responder: Arc<Mutex<Responder>>) {
-    let mut buffer = vec![0u8; latchet_tun::dns::MAX_MESSAGE + 1];
-    loop {
-        let Ok((length, source)) = socket.recv_from(&mut buffer).await else {
-            return;
-        };
-        let reply = match responder.lock() {
-            Ok(responder) => responder.answer(&buffer[..length], latchet_tun::now_ms()),
-            Err(_) => None,
-        };
-        if let Some(reply) = reply {
-            let _ = socket.send_to(&reply, source).await;
-        }
-    }
 }
 
 fn resources_cleanup(routes: &[RoutePlan], runner: &dyn CommandRunner) {
@@ -437,13 +437,16 @@ async fn run(
     node: Node,
     device: TunDevice,
     mut engine: RewriteTerminator,
-    responder: Option<Arc<Mutex<Responder>>>,
+    responder: Arc<Mutex<Responder>>,
     mut resources: Resources,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(device);
     let mut events = node.events();
+    let mut lost6 = resources.guard.lost6();
     let mut buffer = vec![0u8; engine.mtu() + 4];
+    let removed = super::device_removed(resources.device.clone());
+    tokio::pin!(removed);
     loop {
         let tick = if engine.has_pending_work() {
             POLL_TICK_MS
@@ -451,6 +454,7 @@ async fn run(
             IDLE_TICK_MS
         };
         tokio::select! {
+            () = &mut removed => break,
             read = reader.read(&mut buffer) => match read {
                 Ok(0) => break,
                 Ok(count) => {
@@ -473,6 +477,15 @@ async fn run(
                 Some(_) => {}
                 None => break,
             },
+            changed = lost6.changed() => {
+                if changed.is_ok() {
+                    let reason = lost6.borrow_and_update().clone();
+                    if let Some(reason) = reason {
+                        withdraw_ipv6(&node, &responder, &mut resources, &reason);
+                        pump(&mut engine, &mut writer).await;
+                    }
+                }
+            }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -481,43 +494,57 @@ async fn run(
         }
     }
     resources.cleanup();
+    // The answerer's sockets are closed only when the aborted tasks are gone;
+    // a bridge started next on the same address would otherwise find it taken.
+    for listener in std::mem::take(&mut resources.listeners) {
+        let _ = listener.await;
+    }
 }
 
-/// Applies a network map: answerer records, resolver suffixes, hosts block,
-/// the host routes of the peers, the routed target routes and the exit rules.
-fn apply_map(node: &Node, responder: &Option<Arc<Mutex<Responder>>>, resources: &mut Resources) {
+/// Takes IPv6 off the device after the guard found its overlay leaking: the
+/// address and the IPv6 routes go, and the names stop carrying IPv6 addresses.
+fn withdraw_ipv6(
+    node: &Node,
+    responder: &Arc<Mutex<Responder>>,
+    resources: &mut Resources,
+    reason: &str,
+) {
+    let address = node.netmap().map(|map| map.self_node.ip6);
+    resources.routes.retain(|plan| {
+        if plan.is_v6() {
+            if let Err(error) = plan.remove(resources.runner.as_ref()) {
+                warn!(route = %plan.cidr(), %error, "an IPv6 route could not be removed");
+            }
+            false
+        } else {
+            true
+        }
+    });
+    if let Some(address) = address {
+        tun::remove_ipv6_address(
+            resources.runner.as_ref(),
+            &resources.device,
+            address,
+            tun::OVERLAY_V6_PREFIX,
+        );
+    }
+    resources.names.withdraw_ipv6();
+    lock_files(&resources.files).withdraw_ipv6(reason);
+    apply_map(node, responder, resources);
+}
+
+/// Applies a network map: the pinned table and the answerer records here, the
+/// hosts block and the resolver through the name task, the routed target
+/// routes and the exit rules.
+fn apply_map(node: &Node, responder: &Arc<Mutex<Responder>>, resources: &mut Resources) {
     let Some(map) = node.netmap() else {
         return;
     };
-    if let Some(responder) = responder {
-        if let Ok(mut responder) = responder.lock() {
-            responder.set_records(Records::from_netmap(&map));
-        }
-    }
-    if let Some(resolv) = &resources.resolv {
-        if let Err(error) = resolv.write(DNS_OVERLAY_ADDR, &Records::from_netmap(&map).domains()) {
-            warn!(%error, "the system resolver could not be updated");
-        }
-    }
-    if let Some(hosts) = &resources.hosts {
-        if let Err(error) = hosts.write(&tun::hosts_entries(&map)) {
-            warn!(%error, "the managed hosts block could not be updated");
-        }
-    }
-    let targets = map
-        .self_node
-        .routes_out
-        .as_deref()
-        .map(ipv4_route_targets)
-        .unwrap_or_default();
-    let targets: Vec<(Ipv4Addr, u8)> = targets
-        .into_iter()
-        .filter(|(_, prefix)| *prefix != 0)
-        .collect();
-    let allowed =
-        resources
-            .guard
-            .allow_routes(&targets, &crate::tun_guard::peer_addresses(&map), node);
+    let (records, set) = resources.names.apply(&map);
+    lock_responder(responder).set_records(records);
+    resources.name_sync.update(set);
+    let targets = crate::tun_guard::route_targets(&map);
+    let allowed = resources.guard.allow_routes(&targets, node);
     let desired: Vec<RoutePlan> = allowed
         .into_iter()
         .filter_map(|(address, prefix)| {
@@ -538,6 +565,7 @@ fn apply_map(node: &Node, responder: &Option<Arc<Mutex<Responder>>>, resources: 
             resources.runner.as_ref(),
         );
     }
+    resources.guard.set_active(resources.names.active());
     resources.guard.recheck();
 }
 
@@ -555,43 +583,136 @@ async fn pump(engine: &mut RewriteTerminator, writer: &mut (impl AsyncWriteExt +
     }
 }
 
-/// The node side of the engine: dials overlay peers and routed targets and
-/// answers the reserved DNS address from the shared responder.
+/// The node side of the engine: dials peers by name and routed targets and
+/// answers the block's DNS address from the shared responder.
 struct NodeRewriteHost {
     node: Node,
-    responder: Option<Arc<Mutex<Responder>>>,
+    responder: Arc<Mutex<Responder>>,
+    names: Arc<LocalNames>,
+}
+
+impl NodeRewriteHost {
+    /// The name the answerer mapped `address` to, if it did.
+    fn mapped_name(&self, address: IpAddr) -> Option<String> {
+        lock_responder(&self.responder)
+            .mapping()
+            .lookup_ip(address, latchet_tun::now_ms())
+    }
+}
+
+/// What a destination address stands for in the local block.
+///
+/// A pinned address is the name of a peer; the adapter address is this node;
+/// anything else in the block that the answerer did not map is nothing, and
+/// must never be dialled as an address.
+pub(super) fn block_target(names: &LocalNames, address: IpAddr) -> Option<Option<String>> {
+    block_target_in(names.block(), Some(names), address)
+}
+
+/// [block_target] for a bridge whose pinned names may not exist yet: before
+/// they do, every address of the block stands for nothing.
+pub(super) fn block_target_in(
+    block: LocalBlock,
+    names: Option<&LocalNames>,
+    address: IpAddr,
+) -> Option<Option<String>> {
+    let IpAddr::V4(v4) = address else {
+        return None;
+    };
+    if !block.contains(v4) {
+        return None;
+    }
+    Some(names.and_then(|names| names.name_of(v4)))
+}
+
+/// The peer a destination address stands for: a pinned address through its
+/// name, so the same checks as a dial by name apply, an IPv6 address through
+/// the peer that owns it.
+pub(super) fn peer_for(
+    node: &Node,
+    names: &LocalNames,
+    address: IpAddr,
+) -> Option<latchet_proto::identity::NodeId> {
+    match address {
+        IpAddr::V4(v4) => {
+            let name = names.name_of(v4)?;
+            node.resolve(&latchet_core::node::Target::Name(name)).ok()
+        }
+        IpAddr::V6(v6) => node
+            .peers()
+            .into_iter()
+            .find(|peer| peer.ip6 == v6)
+            .map(|peer| peer.key),
+    }
+}
+
+/// The path to the peer a destination address stands for, for traceroute.
+pub(super) fn peer_route_for(
+    node: &Node,
+    names: &LocalNames,
+    address: IpAddr,
+) -> Option<latchet_tun::PeerRoute> {
+    let key = peer_for(node, names, address)?;
+    let status = node.status();
+    let peer = status
+        .peers
+        .iter()
+        .find(|candidate| candidate.online && candidate.peer.key == key)?;
+    let path = peer.path.as_ref()?;
+    let relay = match &path.kind {
+        latchet_proto::netmap::PathKind::Direct => None,
+        latchet_proto::netmap::PathKind::Relay(id)
+        | latchet_proto::netmap::PathKind::RelayTcp(id) => Some(id.clone()),
+    };
+    Some(latchet_tun::PeerRoute {
+        relay,
+        rtt_ms: path.rtt_ms,
+    })
+}
+
+/// A session ping to the online peer a destination address stands for.
+pub(super) fn ping_for(node: &Node, names: &LocalNames, address: IpAddr) -> Option<PeerFuture<()>> {
+    let key = peer_for(node, names, address)?;
+    let online = node
+        .status()
+        .peers
+        .iter()
+        .any(|peer| peer.online && peer.peer.key == key);
+    if !online {
+        return None;
+    }
+    let node = node.clone();
+    Some(Box::pin(
+        async move { node.ping(key).await.map_err(io_failure) },
+    ))
 }
 
 impl RewriteHost for NodeRewriteHost {
     fn resolve(&self, address: IpAddr, port: u16, proto: Proto) -> Option<RewriteTarget> {
         // A mapped name first: the answerer handed the application an address
         // that stands for a custom name or routed host name.
-        if let Some(responder) = &self.responder {
-            if let Ok(responder) = responder.lock() {
-                if let Some(name) = responder
-                    .mapping()
-                    .lookup_ip(address, latchet_tun::now_ms())
-                {
-                    // A custom name picks its target when the connection is made.
-                    let custom = self.node.netmap().is_some_and(|map| {
-                        map.names.as_deref().is_some_and(|names| {
-                            latchet_proto::names::lookup_name(names, &name).is_some()
-                        })
-                    });
-                    if custom {
-                        return Some(RewriteTarget::Name(name));
-                    }
-                    let routes = self.node.routes();
-                    if let Some(route) =
-                        latchet_tun::mapping::route_for_hostname(&routes, &name, proto, port)
-                    {
-                        return Some(RewriteTarget::Via {
-                            router: route.via,
-                            target: name,
-                        });
-                    }
-                }
+        if let Some(name) = self.mapped_name(address) {
+            // A custom name picks its target when the connection is made.
+            let custom = self.node.netmap().is_some_and(|map| {
+                map.names
+                    .as_deref()
+                    .is_some_and(|names| latchet_proto::names::lookup_name(names, &name).is_some())
+            });
+            if custom {
+                return Some(RewriteTarget::Name(name));
             }
+            let routes = self.node.routes();
+            return latchet_tun::mapping::route_for_hostname(&routes, &name, proto, port).map(
+                |route| RewriteTarget::Via {
+                    router: route.via,
+                    target: name,
+                },
+            );
+        }
+        // Inside the block only a pinned name stands for something; any other
+        // address there is refused rather than dialled as it is.
+        if let Some(name) = block_target(&self.names, address) {
+            return name.map(RewriteTarget::Name);
         }
         Some(RewriteTarget::Address(address))
     }
@@ -667,43 +788,11 @@ impl RewriteHost for NodeRewriteHost {
     }
 
     fn peer_route(&self, address: IpAddr) -> Option<latchet_tun::PeerRoute> {
-        let status = self.node.status();
-        let peer = status.peers.iter().find(|candidate| {
-            candidate.online
-                && match address {
-                    IpAddr::V4(v4) => candidate.peer.ip == v4,
-                    IpAddr::V6(v6) => candidate.peer.ip6 == Some(v6),
-                }
-        })?;
-        let path = peer.path.as_ref()?;
-        let relay = match &path.kind {
-            latchet_proto::netmap::PathKind::Direct => None,
-            latchet_proto::netmap::PathKind::Relay(id)
-            | latchet_proto::netmap::PathKind::RelayTcp(id) => Some(id.clone()),
-        };
-        Some(latchet_tun::PeerRoute {
-            relay,
-            rtt_ms: path.rtt_ms,
-        })
+        peer_route_for(&self.node, &self.names, address)
     }
 
     fn ping(&self, address: IpAddr) -> Option<PeerFuture<()>> {
-        let status = self.node.status();
-        let key = status
-            .peers
-            .iter()
-            .find(|peer| {
-                peer.online
-                    && match address {
-                        IpAddr::V4(v4) => peer.peer.ip == v4,
-                        IpAddr::V6(v6) => peer.peer.ip6 == Some(v6),
-                    }
-            })
-            .map(|peer| peer.peer.key)?;
-        let node = self.node.clone();
-        Some(Box::pin(
-            async move { node.ping(key).await.map_err(io_failure) },
-        ))
+        ping_for(&self.node, &self.names, address)
     }
 
     fn ping_routed(
@@ -713,15 +802,13 @@ impl RewriteHost for NodeRewriteHost {
         seq: u16,
         payload: Vec<u8>,
     ) -> Option<PeerFuture<Vec<u8>>> {
-        let mapped_name = self.responder.as_ref().and_then(|responder| {
-            responder
-                .lock()
-                .ok()?
-                .mapping()
-                .lookup_ip(IpAddr::V4(destination), latchet_tun::now_ms())
-        });
-        let (router, target_text) =
-            pick_icmp_router(&self.node, destination, mapped_name.as_deref())?;
+        let mapped_name = self.mapped_name(IpAddr::V4(destination));
+        let (router, target_text) = pick_icmp_router(
+            &self.node,
+            self.names.block(),
+            destination,
+            mapped_name.as_deref(),
+        )?;
         let node = self.node.clone();
         Some(Box::pin(async move {
             let outcome = node
@@ -733,25 +820,18 @@ impl RewriteHost for NodeRewriteHost {
     }
 
     fn routed_icmp_path(&self, destination: Ipv4Addr) -> Option<latchet_tun::RoutedIcmpPath> {
-        let mapped_name = self.responder.as_ref().and_then(|responder| {
-            responder
-                .lock()
-                .ok()?
-                .mapping()
-                .lookup_ip(IpAddr::V4(destination), latchet_tun::now_ms())
-        });
-        routed_icmp_path_for(&self.node, destination, mapped_name.as_deref())
+        let mapped_name = self.mapped_name(IpAddr::V4(destination));
+        routed_icmp_path_for(&self.node, &self.names, destination, mapped_name.as_deref())
     }
 
     fn ping_exit(&self, destination: Ipv4Addr) -> Option<PeerFuture<()>> {
-        let mapped_name = self.responder.as_ref().and_then(|responder| {
-            responder
-                .lock()
-                .ok()?
-                .mapping()
-                .lookup_ip(IpAddr::V4(destination), latchet_tun::now_ms())
-        });
-        ping_exit_for(&self.node, destination, mapped_name.as_deref())
+        let mapped_name = self.mapped_name(IpAddr::V4(destination));
+        ping_exit_for(
+            &self.node,
+            self.names.block(),
+            destination,
+            mapped_name.as_deref(),
+        )
     }
 
     fn probe_routed(
@@ -762,43 +842,31 @@ impl RewriteHost for NodeRewriteHost {
         ttl: u8,
         payload: Vec<u8>,
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
-        let mapped_name = self.responder.as_ref().and_then(|responder| {
-            responder
-                .lock()
-                .ok()?
-                .mapping()
-                .lookup_ip(IpAddr::V4(destination), latchet_tun::now_ms())
-        });
+        let mapped_name = self.mapped_name(IpAddr::V4(destination));
         probe_routed_for(
             &self.node,
+            self.names.block(),
             destination,
             mapped_name.as_deref(),
-            id,
-            seq,
+            (id, seq),
             ttl,
             payload,
         )
     }
 
     fn serve_udp(&self, destination: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
-        let responder = self.responder.as_ref()?;
-        if destination.ip() != IpAddr::V4(responder.lock().ok()?.address()) {
+        let responder = lock_responder(&self.responder);
+        if !is_dns_destination(responder.address(), destination) {
             return None;
         }
-        let responder = responder.lock().ok()?;
         responder.answer(payload, latchet_tun::now_ms())
     }
 }
 
-/// The overlay subnet from the product default.
-fn overlay_network() -> Result<(Ipv4Addr, u8), ErrorObject> {
-    let cidr = Ipv4Cidr::parse(OVERLAY_IPV4_CIDR).map_err(|error| {
-        ErrorObject::new(
-            ErrorCode::Internal,
-            format!("Invalid overlay address range: {error}."),
-        )
-    })?;
-    Ok((cidr.network(), cidr.prefix()))
+/// True for a datagram sent to the answerer's own address on the DNS port;
+/// any other port there is not a query and gets no answer.
+fn is_dns_destination(answerer: Ipv4Addr, destination: SocketAddr) -> bool {
+    destination.ip() == IpAddr::V4(answerer) && destination.port() == latchet_tun::dns::PORT
 }
 
 fn route_error(action: &str, error: io::Error) -> ErrorObject {
@@ -819,15 +887,33 @@ fn route_error(action: &str, error: io::Error) -> ErrorObject {
     )
 }
 
+/// Whether an echo to `destination` may be handed to an exit route.
+///
+/// Inside the local block an address is either pinned to a peer, mapped to a
+/// name by the answerer, or nothing. None of them may fall back to the literal
+/// address: a tombstoned or never issued block address would otherwise leave
+/// through an exit node as if it were a public host.
+pub(super) fn routed_icmp_allowed(
+    block: LocalBlock,
+    destination: Ipv4Addr,
+    mapped_host: Option<&str>,
+) -> bool {
+    mapped_host.is_some() || !block.contains(destination)
+}
+
 /// Picks a unique router that covers `destination` (or its mapped host name)
 /// with `icmp` in its route's `ports` list and is online. Returns `None` when no
 /// route allows `icmp`, when the router is offline, or when multiple distinct
 /// routers match ambiguously.
 pub(super) fn pick_icmp_router(
     node: &Node,
+    block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
 ) -> Option<(latchet_proto::identity::NodeId, String)> {
+    if !routed_icmp_allowed(block, destination, mapped_host) {
+        return None;
+    }
     let map = node.netmap()?;
     let routes = map.self_node.routes_out.as_deref()?;
     let mut routers: Vec<latchet_proto::identity::NodeId> = Vec::new();
@@ -874,10 +960,11 @@ pub(super) fn pick_icmp_router(
 /// mapped host name) when a unique `icmp`-enabled route covers it.
 pub(super) fn routed_icmp_path_for(
     node: &Node,
+    names: &LocalNames,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
 ) -> Option<latchet_tun::RoutedIcmpPath> {
-    let (router, _) = pick_icmp_router(node, destination, mapped_host)?;
+    let (router, _) = pick_icmp_router(node, names.block(), destination, mapped_host)?;
     let status = node.status();
     let peer = status
         .peers
@@ -888,19 +975,24 @@ pub(super) fn routed_icmp_path_for(
         latchet_proto::netmap::PathKind::Relay(id)
         | latchet_proto::netmap::PathKind::RelayTcp(id) => Some(id.clone()),
     });
-    Some(latchet_tun::RoutedIcmpPath {
-        router_ip: peer.peer.ip,
-        relay,
-    })
+    // The router answers as its pinned address, the one its name resolves to
+    // on this host.
+    let suffix = node
+        .netmap()
+        .map(|map| map.network.suffix.clone())
+        .unwrap_or_default();
+    let router_ip = names.address_of(&peer.peer.name.with_suffix(&suffix));
+    Some(latchet_tun::RoutedIcmpPath { router_ip, relay })
 }
 
 /// Sends one session ping to the exit router serving `destination`.
 pub(super) fn ping_exit_for(
     node: &Node,
+    block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
 ) -> Option<PeerFuture<()>> {
-    let (router, _) = pick_icmp_router(node, destination, mapped_host)?;
+    let (router, _) = pick_icmp_router(node, block, destination, mapped_host)?;
     let node = node.clone();
     Some(Box::pin(async move {
         node.ping(router).await.map_err(io_failure)
@@ -910,14 +1002,15 @@ pub(super) fn ping_exit_for(
 /// Sends one TTL-limited traceroute probe through the exit router serving `destination`.
 pub(super) fn probe_routed_for(
     node: &Node,
+    block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
-    id: u16,
-    seq: u16,
+    echo_id: (u16, u16),
     ttl: u8,
     payload: Vec<u8>,
 ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
-    let (router, target_text) = pick_icmp_router(node, destination, mapped_host)?;
+    let (id, seq) = echo_id;
+    let (router, target_text) = pick_icmp_router(node, block, destination, mapped_host)?;
     let node = node.clone();
     Some(Box::pin(async move {
         let outcome = node
@@ -954,6 +1047,59 @@ mod tests {
         assert!(error.message.contains("ip command"), "{}", error.message);
         assert!(error.hint.contains("iproute2"), "{}", error.hint);
         assert!(!error.message.contains("os error"), "{}", error.message);
+    }
+
+    #[test]
+    fn only_port_53_of_the_answerer_is_a_dns_destination() {
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        assert!(is_dns_destination(
+            answerer,
+            SocketAddr::from((answerer, 53))
+        ));
+        assert!(!is_dns_destination(
+            answerer,
+            SocketAddr::from((answerer, 5353))
+        ));
+        assert!(!is_dns_destination(
+            answerer,
+            SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 53))
+        ));
+    }
+
+    fn test_block() -> LocalBlock {
+        LocalBlock::candidates()[1]
+    }
+
+    /// The addresses a block holds that no peer owns must never leave through
+    /// an exit route, whether they were never issued or were pinned once.
+    #[test]
+    fn echo_to_an_address_inside_the_block_is_never_routed() {
+        let block = test_block();
+        let network = u32::from(block.network());
+        for offset in [1u32, 0x0102, 0x4000, 0x8001, 0xc001, 0xff01] {
+            let inside = Ipv4Addr::from(network + offset);
+            assert!(block.contains(inside));
+            assert!(!routed_icmp_allowed(block, inside, None), "{inside}");
+        }
+    }
+
+    #[test]
+    fn echo_to_a_mapped_name_or_an_outside_address_may_be_routed() {
+        let block = test_block();
+        let inside = Ipv4Addr::from(u32::from(block.network()) + 0x8001);
+        assert!(routed_icmp_allowed(block, inside, Some("db.corp.example")));
+        assert!(routed_icmp_allowed(block, Ipv4Addr::new(8, 8, 8, 8), None));
+    }
+
+    /// Before the pinned names exist no address of the block stands for a
+    /// peer, and none is dialled as written.
+    #[test]
+    fn an_address_of_the_block_stands_for_nothing_before_the_names_exist() {
+        let block = test_block();
+        let inside = IpAddr::V4(Ipv4Addr::from(u32::from(block.network()) + 0x0102));
+        assert_eq!(block_target_in(block, None, inside), Some(None));
+        let outside = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(block_target_in(block, None, outside), None);
     }
 
     #[test]

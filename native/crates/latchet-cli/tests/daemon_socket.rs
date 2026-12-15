@@ -92,6 +92,7 @@ async fn a_command_from_another_release_gets_a_clear_error() {
     let (_shutdown, serve) = start_server(directory.path()).await;
     for request in [
         json!({ "v": LOCAL_PROTOCOL_VERSION + 1, "id": 1, "method": "down", "params": {} }),
+        json!({ "v": 1, "id": 1, "method": "status", "params": {} }),
         json!({ "id": 1, "method": "down", "params": {} }),
     ] {
         let error = send_raw(directory.path(), &request)
@@ -103,7 +104,7 @@ async fn a_command_from_another_release_gets_a_clear_error() {
             "{}",
             error.message
         );
-        assert!(error.hint.contains("latchet down"), "{}", error.hint);
+        assert!(error.hint.contains("latchet up"), "{}", error.hint);
     }
     // The daemon is still there and serves this version.
     let mut client = Client::connect(directory.path())

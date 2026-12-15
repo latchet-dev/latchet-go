@@ -2,12 +2,15 @@
 //!
 //! The route installer in this crate drives the system tools, so the readers do
 //! the same: no netlink or routing socket code of our own. Linux is read with
-//! `ip`; macOS with `ifconfig`, `netstat -rn` and `route -n get`. Elsewhere the
-//! readers say "unsupported" and the callers report the check as not made.
+//! `ip`; macOS with `ifconfig`, `netstat -rn` and `route -n get`; Windows with
+//! `route print`, which gives the interface addresses and routes the block
+//! choice needs but no per-address lookup. Where a reader has no tool it says
+//! "unsupported" and the callers report the check as not made.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::Path;
+use std::time::Duration;
 
 use latchet_proto::ip::Ipv4Cidr;
 
@@ -19,12 +22,25 @@ const MAX_LINES: usize = 4096;
 /// Reads interface subnets, main-table routes, default gateways, the system
 /// name servers and the addresses of the control plane host.
 ///
+/// `own_adapter` is the address of the adapter this process runs, once it
+/// exists. Windows names the interface of a route by its address, so that is
+/// how its rows are told apart there; elsewhere the device name does it.
+///
+/// `probe` says whether and how the fake-ip probe runs; see [FakeIp].
+///
 /// An error means the host cannot be inspected here.
-pub fn gather(resolv_conf: &Path, control_host: Option<&str>) -> io::Result<HostFacts> {
+pub fn gather(
+    resolv_conf: &Path,
+    control_host: Option<&str>,
+    own_adapter: Option<Ipv4Addr>,
+    probe: FakeIp<'_>,
+) -> io::Result<HostFacts> {
     let (interfaces, (routes, gateways)) = if cfg!(target_os = "macos") {
         let addresses = run_tool("ifconfig", &[])?;
         let routes = run_tool("netstat", &["-rn", "-f", "inet"])?;
         (parse_ifconfig(&addresses), parse_netstat_routes(&routes))
+    } else if cfg!(windows) {
+        parse_route_print(&run_tool("route", &["print", "-4"])?, own_adapter)
     } else {
         let addresses = run_ip(&["-4", "-o", "addr", "show"])?;
         let routes = run_ip(&["-4", "route", "show", "table", "main"])?;
@@ -34,15 +50,199 @@ pub fn gather(resolv_conf: &Path, control_host: Option<&str>) -> io::Result<Host
         interfaces,
         ..HostFacts::default()
     };
+    facts.tailscale = tailscale_marker();
     facts.routes = routes;
     facts.gateways = gateways;
-    if let Ok(text) = std::fs::read_to_string(resolv_conf) {
+    if cfg!(windows) {
+        // Windows keeps its name servers per interface, not in a file.
+        if let Ok(text) = run_tool(
+            &crate::sys::tun::netsh(),
+            &["interface", "ipv4", "show", "dnsservers"],
+        ) {
+            facts.nameservers = parse_netsh_dns_servers(&text);
+        }
+    } else if let Ok(text) = std::fs::read_to_string(resolv_conf) {
         facts.nameservers = parse_nameservers(&text);
     }
     if let Some(host) = control_host {
         facts.control = resolve_ipv4(host);
     }
+    facts.fake_ip = match probe {
+        FakeIp::Probe => fake_ip_probe().flatten(),
+        FakeIp::Remembered(probe) => probe.answer(
+            &facts.nameservers,
+            &facts.gateways,
+            std::time::Instant::now(),
+            fake_ip_probe,
+        ),
+        FakeIp::Skip => None,
+    };
     Ok(facts)
+}
+
+/// How a reading of the host learns whether the system resolver hands out
+/// fake-ip addresses.
+#[derive(Clone, Copy)]
+pub enum FakeIp<'a> {
+    /// Asks the resolver now.
+    Probe,
+    /// Uses the last answer of a running bridge while it still stands; see
+    /// [FakeIpProbe].
+    Remembered(&'a FakeIpProbe),
+    /// Does not ask: the caller does not look at the answer, and the lookup
+    /// may wait for a slow resolver.
+    Skip,
+}
+
+/// The last fake-ip probe and the name servers and default gateways it was
+/// made under.
+///
+/// A fake-ip DNS server usually comes with a change of the host's name servers
+/// or of the router it sits on, so the probe, a lookup through the system
+/// resolver that may wait for a slow server, is not repeated every monitor
+/// round while neither changed. Not always: behind systemd-resolved the name
+/// server stays 127.0.0.53, and a router can switch fake-ip on in place. So an
+/// answer stands for [FAKE_IP_PROBE_KEEP] at most, and a lookup that did not
+/// finish (no network yet at boot, a resolver that does not answer) is not
+/// remembered at all.
+#[derive(Default)]
+pub struct FakeIpProbe {
+    last: std::sync::Mutex<Option<ProbeRecord>>,
+}
+
+struct ProbeRecord {
+    nameservers: Vec<Ipv4Addr>,
+    gateways: Vec<Ipv4Addr>,
+    at: std::time::Instant,
+    answer: Option<Ipv4Addr>,
+}
+
+/// How long a fake-ip probe answer stands while the name servers and the
+/// gateways stay the same.
+pub const FAKE_IP_PROBE_KEEP: Duration = Duration::from_secs(300);
+
+impl FakeIpProbe {
+    /// The fake-ip answer under these name servers and gateways at `now`: the
+    /// last one when neither changed and it is recent, otherwise a new
+    /// `probe`. The probe gives `None` when the lookup did not finish, and
+    /// `Some` of its answer otherwise.
+    pub fn answer(
+        &self,
+        nameservers: &[Ipv4Addr],
+        gateways: &[Ipv4Addr],
+        now: std::time::Instant,
+        probe: impl FnOnce() -> Option<Option<Ipv4Addr>>,
+    ) -> Option<Ipv4Addr> {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(record) = last.as_ref() {
+            if record.nameservers == nameservers
+                && record.gateways == gateways
+                && now.saturating_duration_since(record.at) < FAKE_IP_PROBE_KEEP
+            {
+                return record.answer;
+            }
+        }
+        let Some(answer) = probe() else {
+            *last = None;
+            return None;
+        };
+        *last = Some(ProbeRecord {
+            nameservers: nameservers.to_vec(),
+            gateways: gateways.to_vec(),
+            at: now,
+            answer,
+        });
+        answer
+    }
+
+    /// Drops the remembered answer, so the next reading asks again: a finding
+    /// that must be confirmed is not confirmed by the answer that led to it.
+    pub fn forget(&self) {
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+/// How long the fake-ip probe waits for the system resolver. A resolver that
+/// does not answer in time is no fake-ip server as far as the block choice
+/// goes, and the start does not wait for it.
+const FAKE_IP_PROBE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Looks the public probe name up through the system resolver and returns the
+/// answer that can only be a fake-ip address, if there is one, or `None` when
+/// the lookup did not finish with an answer.
+///
+/// The lookup runs on its own thread so the wait is bounded; a lookup that
+/// outlasts it finishes in the background and is dropped.
+fn fake_ip_probe() -> Option<Option<Ipv4Addr>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(String::from("fake-ip-probe"))
+        .spawn(move || {
+            // The trailing dot keeps the search domains out of the lookup.
+            let name = format!("{}.", latchet_proto::naming::FAKE_IP_PROBE_NAME);
+            let _ = sender.send(resolve_ipv4(&name));
+        })
+        .ok()?;
+    let answers = receiver.recv_timeout(FAKE_IP_PROBE_WAIT).ok()?;
+    if answers.is_empty() {
+        // The name always resolves somewhere; no address is a failed lookup.
+        return None;
+    }
+    Some(latchet_tun::block::fake_ip_answer(&answers))
+}
+
+/// Finds Tailscale's footprint on this Linux host: its interface, or the
+/// firewall chain it puts in front of every packet from 100.64.0.0/10.
+///
+/// Returns a short description of what was found. The chain is read with the
+/// firewall tools, which need privilege; without it only the interface can be
+/// seen, and a host that cannot be read this way reports nothing.
+pub fn tailscale_marker() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    if let Ok(link) = run_ip(&["-o", "link", "show", "dev", TAILSCALE_DEVICE]) {
+        if link_is_up(&link) {
+            return Some(format!("the interface {TAILSCALE_DEVICE}"));
+        }
+    }
+    let chain_exists = |program: &str, args: &[&str]| {
+        crate::sys::tool::command(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if chain_exists("iptables", &["-S", TAILSCALE_CHAIN])
+        || chain_exists(
+            "nft",
+            &["list", "chain", "ip", "ts-filter", TAILSCALE_CHAIN],
+        )
+    {
+        return Some(format!("the firewall chain {TAILSCALE_CHAIN}"));
+    }
+    None
+}
+
+/// The interface Tailscale creates on Linux.
+const TAILSCALE_DEVICE: &str = "tailscale0";
+/// The firewall chain Tailscale drops foreign 100.64.0.0/10 sources in.
+const TAILSCALE_CHAIN: &str = "ts-input";
+
+/// Whether `ip -o link show` output describes an interface with the UP flag.
+pub fn link_is_up(text: &str) -> bool {
+    text.lines().take(MAX_LINES).any(|line| {
+        line.split_once('<')
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .is_some_and(|(flags, _)| flags.split(',').any(|flag| flag == "UP"))
+    })
 }
 
 /// Asks the kernel which interface it would send a packet for `address` through.
@@ -56,7 +256,7 @@ pub fn route_get(address: Ipv4Addr) -> io::Result<Option<String>> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
-    let output = std::process::Command::new("ip")
+    let output = crate::sys::tool::command("ip")
         .args(["-4", "route", "get", &address.to_string()])
         .output()
         .map_err(unsupported_when_missing)?;
@@ -74,7 +274,7 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
-    let output = std::process::Command::new("ip")
+    let output = crate::sys::tool::command("ip")
         .args(["-6", "route", "get", &address.to_string()])
         .output()
         .map_err(unsupported_when_missing)?;
@@ -82,6 +282,45 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
         return Ok(None);
     }
     Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The interface of the route for exactly `network/prefix`, when the main
+/// table has one.
+///
+/// Linux reads it with `ip -6 route show exact`, macOS with `route -n get`,
+/// which answers for the route that matches and names its destination.
+/// Elsewhere the answer is `Unsupported`.
+pub fn route_device_v6(network: Ipv6Addr, prefix: u8) -> io::Result<Option<String>> {
+    if cfg!(target_os = "macos") {
+        let text = run_tool("route", &["-n", "get", "-inet6", &network.to_string()]);
+        return Ok(text.ok().and_then(|text| exact_bsd_route(&text, network)));
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let text = run_ip(&[
+        "-6",
+        "route",
+        "show",
+        "exact",
+        &format!("{network}/{prefix}"),
+    ])?;
+    Ok(text.lines().find_map(parse_route_get))
+}
+
+/// The interface of a `route -n get` answer whose destination is `network`
+/// itself, not a wider route such as the default one.
+fn exact_bsd_route(text: &str, network: Ipv6Addr) -> Option<String> {
+    let route = BsdRoute::parse(text)?;
+    let destination = route
+        .destination
+        .split('%')
+        .next()?
+        .parse::<Ipv6Addr>()
+        .ok()?;
+    (destination == network)
+        .then_some(route.interface)
+        .flatten()
 }
 
 /// Reports whether IPv6 is disabled on this Linux host (or on `device` if given).
@@ -119,7 +358,7 @@ fn run_ip(args: &[&str]) -> io::Result<String> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
-    let output = std::process::Command::new("ip")
+    let output = crate::sys::tool::command("ip")
         .args(args)
         .output()
         .map_err(unsupported_when_missing)?;
@@ -131,7 +370,7 @@ fn run_ip(args: &[&str]) -> io::Result<String> {
 
 /// Runs `route` with the arguments of one lookup and returns the interface.
 fn bsd_route_get(args: &[&str]) -> io::Result<Option<String>> {
-    let output = std::process::Command::new("route")
+    let output = crate::sys::tool::command("route")
         .args(args)
         .output()
         .map_err(unsupported_when_missing)?;
@@ -142,7 +381,7 @@ fn bsd_route_get(args: &[&str]) -> io::Result<Option<String>> {
 }
 
 fn run_tool(program: &str, args: &[&str]) -> io::Result<String> {
-    let output = std::process::Command::new(program)
+    let output = crate::sys::tool::command(program)
         .args(args)
         .output()
         .map_err(unsupported_when_missing)?;
@@ -193,22 +432,25 @@ pub fn parse_addresses(text: &str) -> Vec<Subnet> {
             continue;
         };
         let device = device.trim_end_matches(':');
-        // A point-to-point address prints "local peer remote/prefix"; the
-        // remote end is the subnet that matters.
-        let text = if first.contains('/') {
-            Some(*first)
-        } else {
-            tokens
-                .iter()
-                .position(|token| *token == "peer")
-                .and_then(|peer| tokens.get(peer + 1).copied())
-        };
-        if let Some(cidr) = text.and_then(parse_destination) {
-            subnets.push(Subnet {
-                device: device.to_owned(),
-                cidr,
-            });
+        // A point-to-point address prints "local peer remote/prefix": the
+        // remote end is the subnet, and the local end is an address of this
+        // host as well, wherever it lies.
+        if first.contains('/') {
+            if let Some(cidr) = parse_destination(first) {
+                subnets.push(Subnet {
+                    device: device.to_owned(),
+                    cidr,
+                });
+            }
+            continue;
         }
+        let remote = tokens
+            .iter()
+            .position(|token| *token == "peer")
+            .and_then(|peer| tokens.get(peer + 1).copied())
+            .and_then(parse_destination);
+        let local = first.parse::<Ipv4Addr>().ok();
+        push_point_to_point(&mut subnets, device, local, remote);
     }
     subnets
 }
@@ -257,6 +499,72 @@ pub fn parse_routes(text: &str) -> (Vec<LocalRoute>, Vec<Ipv4Addr>) {
     (routes, gateways)
 }
 
+/// Parses Windows `route print -4` into interface addresses, non-default
+/// routes and the gateways of default routes.
+///
+/// Only the rows of the active route table are read: the destination, the
+/// netmask, the gateway, the interface address and the metric. The headings and the gateway word for directly attached
+/// routes are translated on localised systems, so neither is relied on.
+/// Windows names the interface of a route by its address; that address stands
+/// for the interface here, and every distinct one counts as an interface
+/// address. Rows of `own`, the adapter this process created, are left out: the
+/// block route through it is not a conflict with itself. The adapter of
+/// another daemon on the same host stays in, so a second one picks another
+/// block.
+pub fn parse_route_print(
+    text: &str,
+    own: Option<Ipv4Addr>,
+) -> (Vec<Subnet>, (Vec<LocalRoute>, Vec<Ipv4Addr>)) {
+    let mut interfaces: Vec<Subnet> = Vec::new();
+    let mut routes = Vec::new();
+    let mut gateways = Vec::new();
+    for line in text.lines().take(MAX_LINES) {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        // The gateway word can be several words long once translated, so the
+        // columns are taken from both ends.
+        let [destination, mask, middle @ .., interface, metric] = tokens.as_slice() else {
+            continue;
+        };
+        if middle.is_empty() {
+            // Four columns: the persistent routes, which the active table
+            // already lists when they apply.
+            continue;
+        }
+        let gateway = middle.join(" ");
+        let (Ok(destination), Ok(mask), Ok(interface), Ok(_)) = (
+            destination.parse::<Ipv4Addr>(),
+            mask.parse::<Ipv4Addr>(),
+            interface.parse::<Ipv4Addr>(),
+            metric.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        let mask = u32::from(mask);
+        let prefix = mask.leading_ones();
+        if mask.checked_shl(prefix).unwrap_or(0) != 0 || Some(interface) == own {
+            continue;
+        }
+        let device = interface.to_string();
+        if !interface.is_loopback() && !interfaces.iter().any(|subnet| subnet.device == device) {
+            interfaces.push(Subnet {
+                device: device.clone(),
+                cidr: Ipv4Cidr::new(interface, 32),
+            });
+        }
+        if prefix == 0 {
+            if let Ok(gateway) = gateway.parse() {
+                gateways.push(gateway);
+            }
+            continue;
+        }
+        routes.push(LocalRoute {
+            cidr: Ipv4Cidr::new(destination, prefix as u8),
+            device,
+        });
+    }
+    (interfaces, (routes, gateways))
+}
+
 /// Parses the name servers of a resolver file.
 pub fn parse_nameservers(text: &str) -> Vec<Ipv4Addr> {
     text.lines()
@@ -270,6 +578,23 @@ pub fn parse_nameservers(text: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Parses `netsh interface ipv4 show dnsservers`: every IPv4 address in it.
+///
+/// The labels are translated on localised systems, so only the addresses are
+/// read; the output names interfaces and servers and nothing else that parses
+/// as an address.
+pub fn parse_netsh_dns_servers(text: &str) -> Vec<Ipv4Addr> {
+    let mut found: Vec<Ipv4Addr> = Vec::new();
+    for word in text.lines().take(MAX_LINES).flat_map(str::split_whitespace) {
+        if let Ok(address) = word.parse::<Ipv4Addr>() {
+            if !address.is_unspecified() && !found.contains(&address) {
+                found.push(address);
+            }
+        }
+    }
+    found
+}
+
 /// Parses the interface of `ip -4 route get` output.
 pub fn parse_route_get(text: &str) -> Option<String> {
     let first = text.lines().next()?;
@@ -278,10 +603,33 @@ pub fn parse_route_get(text: &str) -> Option<String> {
     tokens.get(at + 1).map(|device| (*device).to_owned())
 }
 
+/// The subnet of a point-to-point address's remote end, and its local end as
+/// one address when the remote subnet does not hold it: another VPN may put
+/// its local end in a candidate block while the remote end lies elsewhere.
+fn push_point_to_point(
+    subnets: &mut Vec<Subnet>,
+    device: &str,
+    local: Option<Ipv4Addr>,
+    remote: Option<Ipv4Cidr>,
+) {
+    if let Some(cidr) = remote {
+        subnets.push(Subnet {
+            device: device.to_owned(),
+            cidr,
+        });
+    }
+    if let Some(local) = local.filter(|local| !remote.is_some_and(|cidr| cidr.contains(*local))) {
+        subnets.push(Subnet {
+            device: device.to_owned(),
+            cidr: Ipv4Cidr::new(local, 32),
+        });
+    }
+}
+
 /// Parses macOS `ifconfig`: the IPv4 subnet of every interface address.
 ///
 /// A point-to-point address (`inet A --> B netmask M`) counts as the subnet of
-/// its remote end, as on Linux.
+/// its remote end, and its local end as one address, as on Linux.
 pub fn parse_ifconfig(text: &str) -> Vec<Subnet> {
     let mut subnets = Vec::new();
     let mut device = String::new();
@@ -306,16 +654,21 @@ pub fn parse_ifconfig(text: &str) -> Vec<Subnet> {
                 .and_then(|at| tokens.get(at + 1))
                 .copied()
         };
-        let address = value_after("-->")
-            .and_then(|text| text.parse::<Ipv4Addr>().ok())
-            .unwrap_or(local);
         let Some(prefix) = value_after("netmask").and_then(parse_hex_mask) else {
             continue;
         };
-        subnets.push(Subnet {
-            device: device.clone(),
-            cidr: Ipv4Cidr::new(address, prefix),
-        });
+        match value_after("-->").and_then(|text| text.parse::<Ipv4Addr>().ok()) {
+            Some(remote) => push_point_to_point(
+                &mut subnets,
+                &device,
+                Some(local),
+                Some(Ipv4Cidr::new(remote, prefix)),
+            ),
+            None => subnets.push(Subnet {
+                device: device.clone(),
+                cidr: Ipv4Cidr::new(local, prefix),
+            }),
+        }
     }
     subnets
 }
@@ -453,16 +806,103 @@ fn parse_destination(text: &str) -> Option<Ipv4Cidr> {
 mod tests {
     use super::*;
 
+    /// The probe runs at the first reading and again only after the name
+    /// servers or the default gateways changed, or the answer got old; in
+    /// between the last answer stands.
+    #[test]
+    fn the_fake_ip_probe_runs_again_only_when_dns_or_gateway_changed_or_it_aged() {
+        let probe = FakeIpProbe::default();
+        let runs = std::cell::Cell::new(0);
+        let start = std::time::Instant::now();
+        let fake = Some(Ipv4Addr::new(198, 18, 61, 252));
+        let ask_at = |servers: &[Ipv4Addr],
+                      gateways: &[Ipv4Addr],
+                      at: std::time::Instant,
+                      says: Option<Option<Ipv4Addr>>| {
+            probe.answer(servers, gateways, at, || {
+                runs.set(runs.get() + 1);
+                says
+            })
+        };
+        let ask = |servers: &[Ipv4Addr], gateways: &[Ipv4Addr], says: Option<Ipv4Addr>| {
+            ask_at(servers, gateways, start, Some(says))
+        };
+        let plain = [Ipv4Addr::new(192, 168, 1, 1)];
+        let router = [Ipv4Addr::new(192, 168, 1, 1)];
+        assert_eq!(ask(&plain, &router, None), None);
+        assert_eq!(runs.get(), 1);
+        // Nothing changed: the answer is the last one, whatever the probe
+        // would say now.
+        assert_eq!(ask(&plain, &router, fake), None);
+        assert_eq!(runs.get(), 1);
+        // Another name server.
+        let other = [Ipv4Addr::new(127, 0, 0, 99)];
+        assert_eq!(ask(&other, &router, fake), fake);
+        assert_eq!(runs.get(), 2);
+        assert_eq!(ask(&other, &router, None), fake);
+        assert_eq!(runs.get(), 2);
+        // Another router.
+        let moved = [Ipv4Addr::new(10, 0, 0, 1)];
+        assert_eq!(ask(&other, &moved, None), None);
+        assert_eq!(runs.get(), 3);
+        // The same name server and router (127.0.0.53 behind
+        // systemd-resolved) after a while: asked again.
+        let later = start + FAKE_IP_PROBE_KEEP;
+        assert_eq!(ask_at(&other, &moved, later, Some(fake)), fake);
+        assert_eq!(runs.get(), 4);
+        // Forgotten: asked again at once.
+        probe.forget();
+        assert_eq!(ask_at(&other, &moved, later, Some(None)), None);
+        assert_eq!(runs.get(), 5);
+    }
+
+    /// A lookup that did not finish (no network yet at boot) is not taken for
+    /// a resolver without fake-ip: the next reading asks again and sees the
+    /// fake-ip answer the router gives once it is up.
+    #[test]
+    fn a_fake_ip_probe_that_did_not_finish_is_not_remembered() {
+        let probe = FakeIpProbe::default();
+        let runs = std::cell::Cell::new(0);
+        let now = std::time::Instant::now();
+        let servers = [Ipv4Addr::new(127, 0, 0, 53)];
+        let router = [Ipv4Addr::new(192, 168, 1, 1)];
+        let fake = Some(Ipv4Addr::new(198, 18, 0, 7));
+        let ask = |says: Option<Option<Ipv4Addr>>| {
+            probe.answer(&servers, &router, now, || {
+                runs.set(runs.get() + 1);
+                says
+            })
+        };
+        assert_eq!(ask(None), None);
+        assert_eq!(ask(Some(fake)), fake);
+        assert_eq!(runs.get(), 2);
+        assert_eq!(ask(None), fake);
+        assert_eq!(runs.get(), 2);
+    }
+
     #[test]
     fn interface_addresses_are_read_with_their_prefix_and_peer_form() {
         let text = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n\
                     2: eth0    inet 172.30.0.10/24 brd 172.30.0.255 scope global eth0\\       valid_lft forever\n\
                     5: ppp0    inet 10.9.0.1 peer 10.9.0.2/32 scope global ppp0\\       valid_lft forever\n";
         let subnets = parse_addresses(text);
-        assert_eq!(subnets.len(), 3);
+        assert_eq!(subnets.len(), 4);
         assert_eq!(subnets[1].device, "eth0");
         assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.30.0.0/24").unwrap());
         assert_eq!(subnets[2].cidr, Ipv4Cidr::parse("10.9.0.2/32").unwrap());
+        // The local end of a point-to-point address is this host's too.
+        assert_eq!(subnets[3].device, "ppp0");
+        assert_eq!(subnets[3].cidr, Ipv4Cidr::parse("10.9.0.1/32").unwrap());
+    }
+
+    #[test]
+    fn an_interface_counts_only_when_it_is_up() {
+        let up = "5: tailscale0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1280 qdisc fq_codel state UNKNOWN mode DEFAULT group default qlen 500\\    link/none";
+        let down = "5: tailscale0: <POINTOPOINT,MULTICAST,NOARP> mtu 1280 qdisc noop state DOWN mode DEFAULT group default qlen 500\\    link/none";
+        assert!(link_is_up(up));
+        assert!(!link_is_up(down));
+        assert!(!link_is_up(""));
+        assert!(!link_is_up("Device \"tailscale0\" does not exist."));
     }
 
     #[test]
@@ -489,6 +929,32 @@ mod tests {
         );
     }
 
+    /// Windows lists its name servers per interface; every one counts, also
+    /// on a translated system.
+    #[test]
+    fn windows_name_servers_come_from_netsh() {
+        let text = "\r\nConfiguration for interface \"Ethernet\"\r\n\
+                    \x20   DNS servers configured through DHCP:  198.18.0.2\r\n\
+                    \x20                                         10.213.0.53\r\n\
+                    \x20   Register with which suffix:           Primary only\r\n\r\n\
+                    Konfiguration der Schnittstelle \"WLAN\"\r\n\
+                    \x20   Statisch konfigurierte DNS-Server:    198.18.0.2\r\n\
+                    \x20   Statically Configured DNS Servers:    None\r\n";
+        assert_eq!(
+            parse_netsh_dns_servers(text),
+            vec![Ipv4Addr::new(198, 18, 0, 2), Ipv4Addr::new(10, 213, 0, 53)]
+        );
+    }
+
+    #[test]
+    fn a_macos_route_counts_only_for_its_own_destination() {
+        let network: Ipv6Addr = "fd81:a0f3:8d5a:1::".parse().unwrap();
+        let exact = "   route to: fd81:a0f3:8d5a:1::\ndestination: fd81:a0f3:8d5a:1::\n       mask: ffff:ffff:ffff:ffff::\n  interface: utun7\n";
+        assert_eq!(exact_bsd_route(exact, network), Some(String::from("utun7")));
+        let default = "   route to: fd81:a0f3:8d5a:1::\ndestination: default\n       mask: default\n    gateway: fe80::1%en0\n  interface: en0\n";
+        assert_eq!(exact_bsd_route(default, network), None);
+    }
+
     #[test]
     fn the_egress_device_comes_from_the_first_line() {
         assert_eq!(
@@ -511,9 +977,15 @@ mod tests {
                     \tether 00:00:5e:00:53:01\n\
                     \tinet 172.20.10.95 netmask 0xffffff00 broadcast 172.20.10.255\n\
                     utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\
-                    \tinet 10.235.0.3 --> 10.235.0.3 netmask 0xffffffff\n";
+                    \tinet 10.235.0.3 --> 10.235.0.3 netmask 0xffffffff\n\
+                    utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\
+                    \tinet 100.127.9.9 --> 10.8.0.1 netmask 0xffffffff\n";
         let subnets = parse_ifconfig(text);
-        assert_eq!(subnets.len(), 3);
+        assert_eq!(subnets.len(), 5);
+        // A local end outside the remote subnet is an address of this host.
+        assert_eq!(subnets[3].cidr, Ipv4Cidr::parse("10.8.0.1/32").unwrap());
+        assert_eq!(subnets[4].device, "utun6");
+        assert_eq!(subnets[4].cidr, Ipv4Cidr::parse("100.127.9.9/32").unwrap());
         assert_eq!(subnets[0].cidr, Ipv4Cidr::parse("127.0.0.0/8").unwrap());
         assert_eq!(subnets[1].device, "en0");
         assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.20.10.0/24").unwrap());
@@ -571,6 +1043,124 @@ mod tests {
         assert_eq!(
             BsdRoute::parse("route: writing to routing socket: not in table\n"),
             None
+        );
+    }
+
+    #[test]
+    fn windows_route_print_lists_interfaces_routes_and_gateways_but_not_our_adapter() {
+        let text = "\
+===========================================================================
+Interface List
+ 12...00 15 5d 01 02 03 ......Microsoft Hyper-V Network Adapter
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv4-Routentabelle
+===========================================================================
+Aktive Routen:
+     Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
+          0.0.0.0          0.0.0.0      10.20.1.1     10.20.1.50     25
+        127.0.0.0        255.0.0.0   Auf Verbindung        127.0.0.1    331
+       100.64.0.0      255.192.0.0   Auf Verbindung  100.101.102.103      5
+  100.101.102.103  255.255.255.255   Auf Verbindung  100.101.102.103    261
+      10.20.1.0    255.255.255.0   Auf Verbindung     10.20.1.50    281
+      198.19.0.0      255.255.0.0   Auf Verbindung       198.19.1.1      5
+        224.0.0.0        240.0.0.0   Auf Verbindung        127.0.0.1    331
+===========================================================================
+Ständige Routen:
+  Netzwerkadresse          Netzmaske  Gatewayadresse  Metrik
+       10.9.0.0      255.255.0.0       10.20.1.1       1
+===========================================================================
+";
+        let (interfaces, (routes, gateways)) =
+            parse_route_print(text, Some(Ipv4Addr::new(198, 19, 1, 1)));
+        let devices: Vec<&str> = interfaces
+            .iter()
+            .map(|subnet| subnet.device.as_str())
+            .collect();
+        assert_eq!(devices, ["10.20.1.50", "100.101.102.103"]);
+        assert_eq!(gateways, [Ipv4Addr::new(10, 20, 1, 1)]);
+        let listed: Vec<String> = routes
+            .iter()
+            .map(|route| {
+                format!(
+                    "{}/{} {}",
+                    route.cidr.network(),
+                    route.cidr.prefix(),
+                    route.device
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "127.0.0.0/8 127.0.0.1",
+                "100.64.0.0/10 100.101.102.103",
+                "100.101.102.103/32 100.101.102.103",
+                "10.20.1.0/24 10.20.1.50",
+                "224.0.0.0/4 127.0.0.1",
+            ]
+        );
+        // Tailscale's range pushes the choice past the first candidate.
+        let facts = HostFacts {
+            interfaces,
+            routes,
+            gateways,
+            ..HostFacts::default()
+        };
+        let host = crate::tun_check::block_facts(&facts, "latchet0", &[], &[]);
+        let chosen = latchet_tun::choose(&latchet_tun::LocalBlock::candidates(), None, &host)
+            .expect("a free block");
+        assert_eq!(chosen.network(), Ipv4Addr::new(198, 19, 0, 0));
+    }
+
+    #[test]
+    fn windows_route_print_counts_the_adapter_of_another_daemon() {
+        // A first daemon on this host runs 100.127.0.0/16; before a second one
+        // has an adapter of its own, that adapter is someone else's.
+        let text = "\
+          0.0.0.0          0.0.0.0      10.20.1.1     10.20.1.50     25
+      10.20.1.0    255.255.255.0         On-link     10.20.1.50    281
+      100.127.0.0      255.255.0.0         On-link      100.127.1.1      5
+";
+        let (interfaces, (routes, gateways)) = parse_route_print(text, None);
+        let facts = HostFacts {
+            interfaces,
+            routes,
+            gateways,
+            ..HostFacts::default()
+        };
+        let host = crate::tun_check::block_facts(&facts, "", &[], &[]);
+        let chosen = latchet_tun::choose(&latchet_tun::LocalBlock::candidates(), None, &host)
+            .expect("a free block");
+        assert_eq!(chosen.network(), Ipv4Addr::new(198, 19, 0, 0));
+        // The daemon that owns that adapter does not see itself.
+        let (interfaces, (routes, _)) =
+            parse_route_print(text, Some(Ipv4Addr::new(100, 127, 1, 1)));
+        assert!(interfaces
+            .iter()
+            .all(|subnet| subnet.device != "100.127.1.1"));
+        assert!(routes.iter().all(|route| route.device != "100.127.1.1"));
+    }
+
+    #[test]
+    fn windows_route_print_in_a_legacy_code_page_still_parses() {
+        // A Chinese Windows 10 prints the gateway word in GBK; lossy decoding
+        // turns it into replacement characters, still one column.
+        let raw: &[u8] =
+            b"          0.0.0.0          0.0.0.0    10.20.120.1  10.20.120.160     25\r
+        127.0.0.0        255.0.0.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf         127.0.0.1    331\r
+    10.20.120.0    255.255.255.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf   10.20.120.160    281\r
+";
+        let (interfaces, (routes, gateways)) =
+            parse_route_print(&String::from_utf8_lossy(raw), None);
+        assert_eq!(gateways, [Ipv4Addr::new(10, 20, 120, 1)]);
+        assert_eq!(interfaces.len(), 1);
+        assert_eq!(interfaces[0].device, "10.20.120.160");
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes[1].cidr,
+            Ipv4Cidr::new(Ipv4Addr::new(10, 20, 120, 0), 24)
         );
     }
 
