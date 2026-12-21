@@ -12,7 +12,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "daemon")]
+use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(feature = "daemon")]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
@@ -37,12 +40,9 @@ pub const PROXY_HEADER_LIMIT: usize = 8 * 1024;
 pub const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROXY_CLOSE_DRAIN_LIMIT: u64 = 64 * 1024;
 const PROXY_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long an exposed connection takes to reach the local service.
-const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Longest endpoint text accepted for a listen or local address.
 const MAX_ENDPOINT_TEXT: usize = 128;
-/// Most connections one expose listener forwards at the same time.
-const EXPOSE_CONNECTIONS: usize = 1024;
 /// Most connections one forward listener carries at the same time.
 pub(crate) const FORWARD_CONNECTIONS: usize = 256;
 /// Most tunnel connections one proxy carries at the same time.
@@ -60,21 +60,28 @@ const SOCKS5_USERPASS: u8 = 2;
 ///
 /// The bytes spell a line that version 1 parsers cannot mistake for a header,
 /// which is what lets a local service tell a proxy header from application data.
+#[cfg(feature = "daemon")]
 pub const PROXY_SIGNATURE: [u8; 12] = [
     0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
 ];
 /// Version 2 with the PROXY command: a connection that was forwarded.
+#[cfg(feature = "daemon")]
 pub const PROXY_COMMAND: u8 = 0x21;
 /// Address family TCP over IPv6 with a stream transport.
+#[cfg(feature = "daemon")]
 pub const PROXY_TCP_IPV6: u8 = 0x21;
 /// TLV type that carries the name of the peer node, as UTF-8.
+#[cfg(feature = "daemon")]
 pub const PROXY_TLV_NODE_NAME: u8 = 0xe0;
 /// TLV type that carries one tag of the peer node, as UTF-8.
+#[cfg(feature = "daemon")]
 pub const PROXY_TLV_TAG: u8 = 0xe1;
 /// Fixed part of a PROXY v2 header: signature, version and command, family,
 /// length, and the IPv6 address and port quadruple.
+#[cfg(feature = "daemon")]
 const PROXY_FIXED: usize = 16 + 36;
 /// Longest value one TLV can carry.
+#[cfg(feature = "daemon")]
 const PROXY_TLV_VALUE_MAX: usize = 255;
 
 /// What the local service helpers need from the node they belong to.
@@ -83,6 +90,10 @@ const PROXY_TLV_VALUE_MAX: usize = 255;
 /// session layer pair, without a control plane, and keeps a node from being kept
 /// alive by a stray handle through a reference cycle.
 pub trait ServiceHost: fmt::Debug + Send + Sync {
+    /// Running node for symbolic forwarding.
+    fn node_handle(&self) -> Option<crate::node::Node> {
+        None
+    }
     /// The node's stream layer.
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject>;
     /// Resolves a dial target against the network map in force.
@@ -97,6 +108,7 @@ pub trait ServiceHost: fmt::Debug + Send + Sync {
     /// host that has no address yet (not registered, or between registrations)
     /// reports none and the header carries the unspecified address instead, so
     /// the source address the local service needs is still exact.
+    #[cfg(feature = "daemon")]
     fn overlay_ip6(&self) -> Option<Ipv6Addr> {
         None
     }
@@ -226,13 +238,13 @@ impl Services {
         options: ExposeOptions,
     ) -> ExposeHandle {
         let local = local.into();
+        listener.set_backend(local.clone());
         let (shutdown, shutdown_rx) = watch::channel(false);
         let services = self.clone();
         let task = tokio::spawn(expose_loop(
             services,
             listener,
             port,
-            local.clone(),
             options,
             shutdown_rx.clone(),
         ));
@@ -264,7 +276,7 @@ impl Services {
     pub async fn forward_tcp(
         self: &Arc<Self>,
         listen: SocketAddr,
-        peer: NodeId,
+        target: impl Into<Target>,
         port: u16,
     ) -> Result<ForwardHandle, ErrorObject> {
         if port == 0 {
@@ -275,9 +287,15 @@ impl Services {
         }
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
-        let session = self.host.session()?;
+        self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(forward_loop(session, listener, peer, port, shutdown_rx));
+        let task = tokio::spawn(forward_loop(
+            self.host.clone(),
+            listener,
+            target.into(),
+            port,
+            shutdown_rx,
+        ));
         Ok(ForwardHandle {
             local,
             shutdown,
@@ -290,6 +308,7 @@ impl Services {
     ///
     /// The router applies its own route checks; this side only refuses locally
     /// what it already knows is outside its route list.
+    #[cfg(feature = "daemon")]
     pub async fn forward_tcp_via(
         self: &Arc<Self>,
         listen: SocketAddr,
@@ -327,10 +346,11 @@ impl Services {
     /// The socket is created with mode 0600, so only the user that runs the node
     /// can connect to it. Where the platform has no Unix sockets the call fails
     /// with the unsupported error and nothing is created.
+    #[cfg(feature = "daemon")]
     pub async fn forward_unix(
         &self,
         path: PathBuf,
-        peer: NodeId,
+        peer: impl Into<Target>,
         port: u16,
     ) -> Result<UnixForwardHandle, ErrorObject> {
         if port == 0 {
@@ -339,11 +359,16 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
-        let session = self.host.session()?;
+        self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task =
-            crate::sys::forward::forward_unix(session, path.clone(), peer, port, shutdown_rx)
-                .await?;
+        let task = crate::sys::forward::forward_unix(
+            self.host.clone(),
+            path.clone(),
+            peer.into(),
+            port,
+            shutdown_rx,
+        )
+        .await?;
         Ok(UnixForwardHandle {
             path,
             shutdown,
@@ -483,30 +508,28 @@ impl fmt::Display for LocalTarget {
 impl LocalTarget {
     /// Opens a TCP connection to the target.
     ///
-    /// A name is looked up now, with a short limit, and its addresses are tried
-    /// in the order the resolver returned them. The caller bounds the whole
+    /// A name is looked up now, with a short limit, and its addresses are
+    /// tried with Happy Eyeballs v2 (RFC 8305). The caller bounds the whole
     /// attempt.
     pub async fn connect(&self) -> std::io::Result<tokio::net::TcpStream> {
         let (host, port) = match self {
             Self::Addr(addr) => return crate::egress::connect_tcp(addr).await,
             Self::Name(host, port) => (host.as_str(), *port),
         };
-        let addresses =
+        let addresses: Vec<std::net::SocketAddr> =
             tokio::time::timeout(LOCAL_RESOLVE_TIMEOUT, tokio::net::lookup_host((host, port)))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "the name lookup timed out")
-                })??;
-        let mut last = None;
-        for address in addresses {
-            match crate::egress::connect_tcp(address).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => last = Some(error),
-            }
+                })??
+                .collect();
+        if addresses.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the name has no address",
+            ));
         }
-        Err(last.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "the name has no address")
-        }))
+        crate::egress::connect_tcp_addrs(addresses).await
     }
 }
 
@@ -658,12 +681,14 @@ impl Drop for ForwardHandle {
 /// file has mode 0600. Dropping the handle stops the listener and removes the
 /// socket file; connections that are already open continue until either side
 /// closes them.
+#[cfg(feature = "daemon")]
 pub struct UnixForwardHandle {
     path: PathBuf,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
+#[cfg(feature = "daemon")]
 impl UnixForwardHandle {
     /// The local socket every connection arrives on.
     pub fn path(&self) -> &Path {
@@ -674,6 +699,7 @@ impl UnixForwardHandle {
     pub fn close(self) {}
 }
 
+#[cfg(feature = "daemon")]
 impl fmt::Debug for UnixForwardHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnixForwardHandle")
@@ -682,6 +708,7 @@ impl fmt::Debug for UnixForwardHandle {
     }
 }
 
+#[cfg(feature = "daemon")]
 impl Drop for UnixForwardHandle {
     fn drop(&mut self) {
         self.shutdown.send_replace(true);
@@ -764,6 +791,7 @@ impl Drop for ProxyUrl {
 /// The source port is zero: a session stream is not a TCP connection, so the
 /// peer has no source port to report. The destination port is the overlay port
 /// the peer dialled. The node name and every tag follow as TLVs.
+#[cfg(feature = "daemon")]
 pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> Vec<u8> {
     let mut tlvs = Vec::with_capacity(8 + 2 * peer.name.as_str().len());
     push_tlv(
@@ -796,6 +824,7 @@ pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> 
 /// the PROXY protocol does not define, so the builder keeps the first 255 bytes
 /// instead of emitting a record a reader would parse wrongly. The node name and
 /// tag limits of the protocol are far below it.
+#[cfg(feature = "daemon")]
 fn push_tlv(out: &mut Vec<u8>, kind: u8, value: &[u8]) {
     let value = &value[..value.len().min(PROXY_TLV_VALUE_MAX)];
     out.push(kind);
@@ -882,28 +911,23 @@ async fn expose_loop(
     services: Arc<Services>,
     mut listener: session::TcpListener,
     port: u16,
-    local: LocalTarget,
+
     options: ExposeOptions,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let permits = Arc::new(Semaphore::new(EXPOSE_CONNECTIONS));
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
+            accepted = listener.accept_backend() => {
+                let (stream, peer, (backend, permit)) = match accepted {
                     Ok(accepted) => accepted,
                     Err(_) => return,
                 };
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(peer = %peer.key.short(), "expose connection limit reached");
-                    continue;
-                };
                 let services = services.clone();
-                let local = local.clone();
+
                 tokio::spawn(async move {
                     let _permit = permit;
-                    forward_to_local(services, stream, peer, port, &local, options).await;
+                    forward_to_local(services, stream, peer, port, backend, options).await;
                 });
             }
         }
@@ -915,25 +939,9 @@ async fn forward_to_local(
     mut stream: session::TcpStream,
     peer: PeerInfo,
     port: u16,
-    local: &LocalTarget,
+    mut local_stream: tokio::net::TcpStream,
     options: ExposeOptions,
 ) {
-    let connected = tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, local.connect()).await;
-    let mut local_stream = match connected {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            // The published port stays published while the local service is
-            // down: a peer that dials it gets the session's not-published or
-            // unreachable answer, not a stale "up" in the network map. A health
-            // state for published services is raised from this branch.
-            debug!(%error, %local, "expose: the local service is unreachable");
-            return;
-        }
-        Err(_) => {
-            debug!(%local, "expose: connecting to the local service timed out");
-            return;
-        }
-    };
     // The local service sees this address as its peer; it is the key whois uses.
     let source = match local_stream.local_addr() {
         Ok(address) => address,
@@ -946,14 +954,18 @@ async fn forward_to_local(
     // connection exists: a service that is not listening never sees one. A
     // service that does not parse the header reads it as application data,
     // which is why the option is off unless the operator asks for it.
+    #[cfg(feature = "daemon")]
     let header = options.proxy_protocol.then(|| {
         let destination = services.host.overlay_ip6().unwrap_or(Ipv6Addr::UNSPECIFIED);
         proxy_v2_header(&peer, destination, port)
     });
+    #[cfg(not(feature = "daemon"))]
+    let _ = (&options, port);
     services.remember(source, peer);
+    #[cfg(feature = "daemon")]
     if let Some(header) = header {
         if let Err(error) = local_stream.write_all(&header).await {
-            debug!(%error, %local, "expose: the proxy header could not be delivered");
+            debug!(%error, "expose: the proxy header could not be delivered");
             services.forget(source);
             return;
         }
@@ -964,10 +976,28 @@ async fn forward_to_local(
 
 // --------------------------------------------------------------- forward
 
+pub(crate) async fn open_target(
+    host: &dyn ServiceHost,
+    target: &Target,
+    port: u16,
+) -> Result<session::TcpStream, ErrorObject> {
+    if let Some(node) = host.node_handle() {
+        return node.dial_tcp_target(target, port).await;
+    }
+    let peer = match target {
+        Target::Key(key) => *key,
+        _ => host.resolve(target)?,
+    };
+    host.session()?
+        .dial_tcp(peer, port)
+        .await
+        .map_err(ErrorObject::from)
+}
+
 async fn forward_loop(
-    session: Arc<SessionLayer>,
+    host: Arc<dyn ServiceHost>,
     listener: tokio::net::TcpListener,
-    peer: NodeId,
+    target: Target,
     port: u16,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -978,19 +1008,19 @@ async fn forward_loop(
             accepted = listener.accept() => {
                 let Ok((local, _addr)) = accepted else { return };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(peer = %peer.short(), "forward connection limit reached");
+                    debug!(%target, "forward connection limit reached");
                     continue;
                 };
-                let session = session.clone();
+                let host=host.clone(); let target=target.clone();
                 // The connection is not owned by the listener handle: dropping
                 // the handle only stops new ones.
                 tokio::spawn(async move {
                     let _permit = permit;
                     let mut local = local;
-                    let mut remote = match session.dial_tcp(peer, port).await {
+                    let mut remote = match open_target(host.as_ref(),&target,port).await {
                         Ok(stream) => stream,
                         Err(error) => {
-                            debug!(%error, peer = %peer.short(), "forward: the dial failed");
+                            debug!(%error, %target, "forward: the dial failed");
                             return;
                         }
                     };
@@ -1002,6 +1032,7 @@ async fn forward_loop(
 }
 
 /// One local forwarding loop that reaches its target through a router node.
+#[cfg(feature = "daemon")]
 async fn forward_loop_via(
     session: Arc<SessionLayer>,
     listener: tokio::net::TcpListener,
@@ -1070,6 +1101,7 @@ pub(crate) enum ProxyAccess {
     Token(Arc<String>),
     /// The no-credential proxy of the loopback listener: private destinations
     /// only, plus the loopback endpoints.
+    #[cfg(feature = "daemon")]
     Local(crate::local_proxy::LocalAccess),
 }
 
@@ -1102,12 +1134,17 @@ pub(crate) async fn proxy_loop(
 }
 
 /// The far end of a tunnel: a session stream to a peer, or a direct connection.
+#[cfg(feature = "daemon")]
 trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+#[cfg(feature = "daemon")]
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TunnelStream for T {}
 
 /// One tunnelled connection, ready to be spliced.
 struct Tunnel {
+    #[cfg(feature = "daemon")]
     remote: Box<dyn TunnelStream>,
+    #[cfg(not(feature = "daemon"))]
+    remote: session::TcpStream,
     /// Bytes the client sent after its HTTP head; they belong to the tunnel.
     leftover: Vec<u8>,
 }
@@ -1363,6 +1400,7 @@ async fn http_tunnel(
     // is open: a CONNECT is answered, a plain request is forwarded as it is.
     let (target, forwarded, answer) = match access {
         ProxyAccess::Token(token) => (parse_http_connect(&head, token)?, leftover, true),
+        #[cfg(feature = "daemon")]
         ProxyAccess::Local(local) => match local.parse_http(&head)? {
             crate::local_proxy::LocalRequest::Connect(target) => (target, leftover, true),
             crate::local_proxy::LocalRequest::Forward { target, head } => {
@@ -1416,6 +1454,7 @@ async fn socks5_tunnel(
     greeting.extend_from_slice(&methods);
     let greeting_result = match access {
         ProxyAccess::Token(_) => parse_socks5_greeting(&greeting),
+        #[cfg(feature = "daemon")]
         ProxyAccess::Local(_) => crate::local_proxy::parse_socks5_greeting_open(&greeting),
     };
     let method = match greeting_result {
@@ -1429,8 +1468,10 @@ async fn socks5_tunnel(
         .await
         .map_err(|_| None)?;
 
-    if let ProxyAccess::Token(token) = access {
-        socks5_authenticate(client, token).await?;
+    match access {
+        ProxyAccess::Token(token) => socks5_authenticate(client, token).await?,
+        #[cfg(feature = "daemon")]
+        ProxyAccess::Local(_) => {}
     }
 
     let mut prefix = [0u8; 4];
@@ -1511,6 +1552,7 @@ async fn socks5_authenticate(
 /// Opens the far end for a target. The local proxy sends private destinations
 /// through the network and connects every other one directly, the way the client
 /// would have without a proxy.
+#[cfg(feature = "daemon")]
 async fn open_remote(
     services: &Arc<Services>,
     access: &ProxyAccess,
@@ -1529,7 +1571,18 @@ async fn open_remote(
     }
 }
 
+/// Opens the far end for a token-protected proxy target.
+#[cfg(not(feature = "daemon"))]
+async fn open_remote(
+    services: &Arc<Services>,
+    _access: &ProxyAccess,
+    target: &ProxyTarget,
+) -> Result<session::TcpStream, ErrorObject> {
+    connect_target(services, &target.host, target.port).await
+}
+
 /// Connects to a public destination with the system resolver.
+#[cfg(feature = "daemon")]
 async fn connect_direct(
     host: &str,
     port: u16,
@@ -1549,30 +1602,29 @@ async fn connect_direct(
         .with_hint("Check the name, or connect without the proxy.")
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let addresses = tokio::net::lookup_host((host, port))
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|_| not_found())?;
-    let mut refused = None;
-    for address in addresses {
-        if refused_address(address) {
-            continue;
-        }
-        match tokio::net::TcpStream::connect(address).await {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(Box::new(stream));
-            }
-            Err(error) => refused = Some(error),
-        }
+        .map_err(|_| not_found())?
+        .filter(|address| !refused_address(*address))
+        .collect();
+    if addresses.is_empty() {
+        return Err(not_found());
     }
-    Err(match refused {
-        Some(error) => ErrorObject::new(
-            ErrorCode::PeerUnreachable,
-            format!("The connection to {host}:{port} failed: {error}."),
-        )
-        .with_hint("Check that the address is reachable from this machine."),
-        None => not_found(),
-    })
+    // Local proxy direct connections carry user traffic to public destinations,
+    // not daemon control traffic: use unmarked Happy Eyeballs so `--exit-node`
+    // and full-tunnel policy routing still govern them instead of being
+    // bypassed by the daemon's socket mark.
+    let stream = crate::egress::connect_tcp_addrs_unmarked(addresses)
+        .await
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::PeerUnreachable,
+                format!("The connection to {host}:{port} failed: {error}."),
+            )
+            .with_hint("Check that the address is reachable from this machine.")
+        })?;
+    let _ = stream.set_nodelay(true);
+    Ok(Box::new(stream))
 }
 
 /// Resolves a proxy target and opens a session stream to it.
@@ -1598,11 +1650,8 @@ async fn connect_target(
             .map_err(ErrorObject::from);
     }
     let target = Target::from(host.to_owned());
-    if let Ok(peer) = services.host.resolve(&target) {
-        return session
-            .dial_tcp(peer, port)
-            .await
-            .map_err(ErrorObject::from);
+    if services.host.resolve(&target).is_ok() {
+        return open_target(services.host.as_ref(), &target, port).await;
     }
     let via_target = ViaTarget::parse_text(host).map_err(|_| {
         ErrorObject::new(
@@ -1800,6 +1849,7 @@ fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD as BASE64;
+    #[cfg(feature = "daemon")]
     use latchet_proto::identity::{NodeName, Tag};
     use std::sync::Mutex;
 
@@ -1977,6 +2027,7 @@ mod tests {
         assert!(parse_socks5_request(&bad).is_err());
     }
 
+    #[cfg(feature = "daemon")]
     fn peer(name: &str, tags: &[&str], ip6: Ipv6Addr) -> PeerInfo {
         PeerInfo {
             key: NodeId::from_bytes([7u8; 32]),
@@ -1990,6 +2041,7 @@ mod tests {
     }
 
     /// What a minimal PROXY v2 reader finds in a header.
+    #[cfg(feature = "daemon")]
     struct ParsedProxy {
         family: u8,
         source: Ipv6Addr,
@@ -2002,6 +2054,7 @@ mod tests {
     /// An independent reader written from the PROXY protocol text, not from
     /// the builder: it checks the signature, the version and command, the
     /// length field against the buffer, and walks the TLVs to the end.
+    #[cfg(feature = "daemon")]
     fn parse_proxy_v2(header: &[u8]) -> ParsedProxy {
         assert_eq!(&header[..12], b"\r\n\r\n\x00\r\nQUIT\n");
         assert_eq!(header[12], 0x21, "version 2, PROXY command");
@@ -2033,10 +2086,12 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "daemon")]
     fn v6(last: u16) -> Ipv6Addr {
         Ipv6Addr::new(0xfdaa, 0xb2e9, 0x7684, 0x358e, 0, 0, 0, last)
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn the_proxy_header_carries_both_ip6_addresses() {
         let peer = peer("api", &["db", "prod"], v6(7));
@@ -2057,6 +2112,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn a_peer_without_tags_carries_only_its_name() {
         let peer = peer("edge", &[], v6(9));
@@ -2068,6 +2124,7 @@ mod tests {
         assert_eq!(parse_proxy_v2(&header).tlvs.len(), 1);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn an_unregistered_node_is_written_as_the_unspecified_destination() {
         let peer = peer("api", &[], v6(7));
@@ -2076,6 +2133,7 @@ mod tests {
         assert_eq!(parsed.source, v6(7));
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn a_tlv_value_never_reports_a_length_it_does_not_have() {
         let mut out = Vec::new();

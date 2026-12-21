@@ -216,9 +216,8 @@ impl Node {
 
     #[inline(never)]
     async fn dial_target(&self, target: Target, port: u16) -> Result<TcpStream, Error> {
-        let peer = self.resolve_target(&target)?;
         self.inner
-            .dial_tcp(peer, port)
+            .dial_tcp_target(&target.0, port)
             .await
             .map(TcpStream::from_core)
             .map_err(Error::from_core)
@@ -414,9 +413,8 @@ impl Node {
 
     #[inline(never)]
     async fn dial_udp_target(&self, target: Target, port: u16) -> Result<UdpSocket, Error> {
-        let peer = self.resolve_target(&target)?;
         self.inner
-            .dial_udp(peer, port)
+            .dial_udp_target(&target.0, port)
             .await
             .map(UdpSocket::from_core)
             .map_err(Error::from_core)
@@ -547,7 +545,18 @@ impl Node {
     /// It is this node's consent only: a route the administrator approved for
     /// this node still has to exist before anything is forwarded.
     pub fn set_router(&self, enabled: bool) -> Result<(), Error> {
-        self.inner.set_router(enabled).map_err(Error::from_core)
+        #[cfg(feature = "router")]
+        {
+            self.inner.set_router(enabled).map_err(Error::from_core)
+        }
+        #[cfg(not(feature = "router"))]
+        {
+            let _ = enabled;
+            Err(Error::new(
+                ErrorCode::Unsupported,
+                "The router role is not enabled in this build.",
+            ))
+        }
     }
 
     /// Tells the node whether the application is in the foreground, in the
@@ -769,10 +778,16 @@ pub struct EventStream {
 impl EventStream {
     /// Waits for the next event. Returns `None` once the node is gone.
     pub async fn recv(&mut self) -> Option<NodeEvent> {
-        Some(match self.inner.recv_or_lag().await? {
-            Ok(event) => NodeEvent::from_core(event),
-            Err(missed) => lagged(missed),
-        })
+        loop {
+            match self.inner.recv_or_lag().await? {
+                Ok(event) => {
+                    if let Some(event) = NodeEvent::from_core(event) {
+                        return Some(event);
+                    }
+                }
+                Err(missed) => return Some(lagged(missed)),
+            }
+        }
     }
 }
 
@@ -788,11 +803,14 @@ fn data_plane_thread_from_env() -> bool {
     std::env::var(ENV_DATA_PLANE_THREAD).ok().as_deref() == Some("1")
 }
 
+type GatewayStarter =
+    fn(&latchet_core::node::Node) -> Result<(), latchet_proto::errors::ErrorObject>;
+
 /// Builds a [`Node`].
 ///
 /// A node needs a join key the first time it runs and a place to keep its key;
 /// once it has a state directory neither the token nor the name is needed again.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Builder {
     token: Option<String>,
     join_from_env: bool,
@@ -800,8 +818,25 @@ pub struct Builder {
     ephemeral: bool,
     name: Option<String>,
     gateway: bool,
+    gateway_starter: Option<GatewayStarter>,
     router: bool,
+    #[cfg(feature = "router")]
+    router_enabler: Option<fn(&latchet_core::session::SessionLayer)>,
     shutdown_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for Builder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Builder")
+            .field("join_from_env", &self.join_from_env)
+            .field("state_dir", &self.state_dir)
+            .field("ephemeral", &self.ephemeral)
+            .field("name", &self.name)
+            .field("gateway", &self.gateway)
+            .field("router", &self.router)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Builder {
@@ -829,6 +864,10 @@ impl Builder {
     /// permissions that only the current user can read.
     pub fn state_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.state_dir = Some(path.into());
+        #[cfg(feature = "router")]
+        {
+            self.router_enabler = Some(latchet_core::node::enable_router_on_session);
+        }
         self
     }
 
@@ -867,6 +906,7 @@ impl Builder {
     /// alone, so this option grants no new reachability by itself.
     pub fn gateway(mut self, gateway: bool) -> Self {
         self.gateway = gateway;
+        self.gateway_starter = gateway.then_some(latchet_core::node::Node::start_gateway);
         self
     }
 
@@ -878,6 +918,10 @@ impl Builder {
     /// node the policy routes through grants nothing by itself.
     pub fn router(mut self, router: bool) -> Self {
         self.router = router;
+        #[cfg(feature = "router")]
+        if router {
+            self.router_enabler = Some(latchet_core::node::enable_router_on_session);
+        }
         self
     }
 
@@ -895,6 +939,13 @@ impl Builder {
 
     /// Starts the node and waits until it is registered and has a network map.
     pub async fn build(self) -> Result<Node, Error> {
+        #[cfg(not(feature = "router"))]
+        if self.router {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "The router role is not enabled in this build.",
+            ));
+        }
         let location = self.location()?;
         let token = self.token()?;
         let name = match self.name.as_deref() {
@@ -907,24 +958,19 @@ impl Builder {
             None => (None, None),
         };
         let config = NodeConfig {
-            location,
             token,
             short_key,
             name,
             gateway: self.gateway,
+            gateway_starter: self.gateway_starter,
             router: self.router,
-            // The cross-organization mode is a connector deployment detail;
-            // the SDK builder does not expose it.
-            cross_org_dir: None,
-            // The outbound proxy comes from the environment unless the
-            // application sets it explicitly; the builder has no setter for it
-            // because an application that needs one can set the variables.
-            outbound_proxy: None,
-            no_proxy: None,
+            #[cfg(feature = "router")]
+            router_enabler: self.router_enabler,
             shutdown_timeout: self
                 .shutdown_timeout
                 .unwrap_or(latchet_core::node::DEFAULT_SHUTDOWN_TIMEOUT),
             data_plane_thread: data_plane_thread_from_env(),
+            ..NodeConfig::new(location)
         };
         let inner = latchet_core::node::Node::start(config)
             .await
@@ -987,6 +1033,12 @@ fn invalid_name(text: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_debug_omits_join_token() {
+        let builder = Node::builder().join_token("example-credential");
+        assert!(!format!("{builder:?}").contains("example-credential"));
+    }
 
     /// The node handle is passed between tasks and stored in shared state, so it
     /// has to be cheap to clone and safe to share.
@@ -1084,5 +1136,24 @@ mod tests {
     fn version_and_commit_queries_return_non_empty_build_metadata() {
         assert_eq!(crate::version(), env!("CARGO_PKG_VERSION"));
         assert!(!crate::commit().is_empty());
+    }
+
+    #[cfg(not(feature = "router"))]
+    #[tokio::test]
+    async fn builder_router_without_router_feature_returns_unsupported_without_writing_state() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-no-router-builder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = Builder::default()
+            .state_dir(&dir)
+            .router(true)
+            .build()
+            .await
+            .expect_err("router(true) must be refused when the router feature is disabled");
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(
+            !dir.exists(),
+            "state_dir must not be created when router(true) is unsupported"
+        );
     }
 }

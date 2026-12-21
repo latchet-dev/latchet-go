@@ -17,6 +17,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,8 +34,12 @@ use crate::sys;
 use crate::tls::{Identity, TlsError};
 
 pub use latchet_proto::naming::{
-    LOCAL_NAMES_FILE, NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
+    LOCAL_NAMES_FILE, NODE_CONFIG_FILE, NODE_KEY_FILE, SDK_LOCK_FILE, SDK_PID_FILE,
+    SERVER_KEY_NEXT_FILE, STATE_FILE,
 };
+/// Largest `sdk.pid` payload read when inspecting an active SDK process.
+#[cfg(feature = "daemon")]
+const MAX_SDK_PID_BYTES: usize = 256;
 /// Schema version written to [`STATE_FILE`].
 ///
 /// From release 0.2.0 on, `state.json`, `node-config.json` and `published.json`
@@ -54,6 +59,7 @@ const MAX_STATE_BYTES: usize = 64 * 1024;
 /// Largest local names file this node reads. The TUN code writes at most
 /// 12000 names of at most 253 bytes, about 3 MiB; the parser there checks the
 /// exact layout, this only keeps a damaged file from being read without bound.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub const MAX_LOCAL_NAMES_BYTES: usize = 4 * 1024 * 1024;
 /// Largest `server-key-next.json` this node accepts.
 ///
@@ -125,6 +131,10 @@ pub struct NodeState {
     /// endpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_fallbacks: Vec<String>,
+    /// The canonical primary control endpoint when `control` is currently a
+    /// backup endpoint. Omitted when `control` itself is the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_primary: Option<String>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
@@ -146,19 +156,54 @@ impl NodeState {
         result: &RegisterResult,
         endpoints: &[ControlEndpoint],
     ) -> Self {
+        Self::from_registration_with_primary(node_id, server_key, result, endpoints, None)
+    }
+
+    /// Builds the state to persist from a successful registration, recording
+    /// the canonical primary endpoint whenever the node registered through a
+    /// backup endpoint.
+    pub fn from_registration_with_primary(
+        node_id: NodeId,
+        server_key: NodeId,
+        result: &RegisterResult,
+        endpoints: &[ControlEndpoint],
+        primary: Option<&ControlEndpoint>,
+    ) -> Self {
         let (first, rest) = endpoints
             .split_first()
             .expect("a node registers through at least one control endpoint");
+        let control_primary = primary
+            .filter(|candidate| *candidate != first && endpoints.contains(*candidate))
+            .map(ToString::to_string);
         Self {
             version: STATE_VERSION,
             node_id,
             name: result.name.clone(),
             control: first.to_string(),
             control_fallbacks: rest.iter().map(ToString::to_string).collect(),
+            control_primary,
             server_key,
             network: result.network.clone(),
             lock_required: false,
         }
+    }
+
+    /// The canonical primary control endpoint recorded in the file, falling
+    /// back to `control` when no separate primary is recorded.
+    pub fn primary_endpoint(&self) -> Result<ControlEndpoint, ErrorObject> {
+        let all = self.endpoints()?;
+        if let Some(raw) = &self.control_primary {
+            let parsed = ControlEndpoint::parse(raw).map_err(|_| {
+                ErrorObject::new(
+                    ErrorCode::StateCorrupt,
+                    "The saved primary control endpoint is not a valid host:port pair.",
+                )
+            })?;
+            if all.contains(&parsed) {
+                return Ok(parsed);
+            }
+        }
+        Ok(all[0].clone())
     }
 
     /// The control endpoint that answered last.
@@ -197,29 +242,10 @@ pub fn load(location: &StateLocation) -> Result<Option<NodeState>, ErrorObject> 
         return Ok(None);
     };
     let path = directory.join(STATE_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("read", &path, error)),
+    let Some(bytes) = read_state_file(&path, "state", MAX_STATE_BYTES)? else {
+        return Ok(None);
     };
-    if bytes.len() > MAX_STATE_BYTES {
-        return Err(ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The state file {} is larger than {MAX_STATE_BYTES} bytes.",
-                path.display()
-            ),
-        ));
-    }
-    let corrupt = |error: serde_json::Error| {
-        ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The state file {} could not be parsed: {error}.",
-                path.display()
-            ),
-        )
-    };
+    let corrupt = |error| parse_error(&path, "state", error);
     // The version is read first: a file from an older release is not damaged,
     // it has a layout this release no longer reads.
     let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(corrupt)?;
@@ -252,13 +278,12 @@ pub fn save(location: &StateLocation, state: &NodeState) -> Result<(), ErrorObje
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
-    let bytes = serde_json::to_vec_pretty(state).map_err(|_| {
-        ErrorObject::new(ErrorCode::Internal, "The node state could not be encoded.")
-    })?;
-    let path = directory.join(STATE_FILE);
-    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+    write_state_file(
+        directory,
+        STATE_FILE,
+        serde_json::to_vec_pretty(state),
+        "The node state could not be encoded.",
+    )
 }
 
 /// What the local administrator switched on for this node.
@@ -288,6 +313,17 @@ pub struct NodePreferences {
     /// keeps its address across restarts. Written as 32 hex characters.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "seed_hex")]
     pub local_addr_seed: Option<[u8; 16]>,
+    /// Whether the daemon offers to host peer relays. Absent (`None`) defaults
+    /// to `true` for compatibility with 0.2.x `node-config.json` files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<bool>,
+}
+
+impl NodePreferences {
+    /// Effective local peer-relay host preference (`true` when absent).
+    pub fn relay_enabled(&self) -> bool {
+        self.relay.unwrap_or(true)
+    }
 }
 
 mod seed_hex {
@@ -326,31 +362,11 @@ pub fn load_preferences(location: &StateLocation) -> Result<NodePreferences, Err
         return Ok(NodePreferences::default());
     };
     let path = directory.join(NODE_CONFIG_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(NodePreferences::default())
-        }
-        Err(error) => return Err(io_error("read", &path, error)),
+    let Some(bytes) = read_state_file(&path, "node preferences", MAX_NODE_CONFIG_BYTES)? else {
+        return Ok(NodePreferences::default());
     };
-    if bytes.len() > MAX_NODE_CONFIG_BYTES {
-        return Err(ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The node preferences file {} is larger than {MAX_NODE_CONFIG_BYTES} bytes.",
-                path.display()
-            ),
-        ));
-    }
-    let preferences: NodePreferences = serde_json::from_slice(&bytes).map_err(|error| {
-        ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The node preferences file {} could not be parsed: {error}.",
-                path.display()
-            ),
-        )
-    })?;
+    let preferences: NodePreferences = serde_json::from_slice(&bytes)
+        .map_err(|error| parse_error(&path, "node preferences", error))?;
     // The local proxy takes no credential, so an address other machines can
     // reach would hand the network to them.
     if preferences
@@ -377,19 +393,16 @@ pub fn save_preferences(
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
-    let bytes = serde_json::to_vec(config).map_err(|_| {
-        ErrorObject::new(
-            ErrorCode::Internal,
-            "The node preferences could not be encoded.",
-        )
-    })?;
-    let path = directory.join(NODE_CONFIG_FILE);
-    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+    write_state_file(
+        directory,
+        NODE_CONFIG_FILE,
+        serde_json::to_vec(config),
+        "The node preferences could not be encoded.",
+    )
 }
 
 /// The address seed of TUN mode for a chosen local address block.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub struct LocalBlockSeed {
     /// The seed that spreads peer names over the block.
     pub seed: [u8; 16],
@@ -406,6 +419,7 @@ pub struct LocalBlockSeed {
 /// lands on another name's slot. Without a state directory the seed is new on
 /// every call. When the preferences cannot be read the seed is new as well and
 /// nothing is written over the file.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn keep_local_block(
     location: &StateLocation,
     block: Ipv4Addr,
@@ -427,6 +441,7 @@ pub fn keep_local_block(
 /// keeps block and seed with [save_local_block] once the block works, so a
 /// block that never ran is not remembered. When the preferences cannot be read
 /// the seed is new and `not_kept` says why.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn local_addr_seed(location: &StateLocation) -> Result<LocalBlockSeed, ErrorObject> {
     match load_preferences(location) {
         Ok(preferences) => Ok(LocalBlockSeed {
@@ -446,6 +461,7 @@ pub fn local_addr_seed(location: &StateLocation) -> Result<LocalBlockSeed, Error
 /// Keeps `block` and `seed` in the preferences at `location`; returns why
 /// they could not be written, if they could not. Without a state directory
 /// nothing is written.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn save_local_block(
     location: &StateLocation,
     block: Ipv4Addr,
@@ -464,6 +480,7 @@ pub fn save_local_block(
     save_preferences(location, &preferences).err()
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 fn random_seed() -> Result<[u8; 16], ErrorObject> {
     use ring::rand::SecureRandom;
     let mut seed = [0u8; 16];
@@ -479,6 +496,7 @@ fn random_seed() -> Result<[u8; 16], ErrorObject> {
 }
 
 /// Reads the saved local names of TUN mode; `None` when there are none.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn load_local_names(location: &StateLocation) -> Result<Option<Vec<u8>>, ErrorObject> {
     use std::io::Read;
     let Some(directory) = location.path() else {
@@ -508,6 +526,7 @@ pub fn load_local_names(location: &StateLocation) -> Result<Option<Vec<u8>>, Err
 
 /// Writes the local names of TUN mode atomically. Does nothing in memory-only
 /// mode.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
         return Ok(());
@@ -518,8 +537,7 @@ pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), Er
             "The local names are larger than the file may be.",
         ));
     }
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
+    create_state_directory(directory)?;
     let path = directory.join(LOCAL_NAMES_FILE);
     sys::write_atomic_private(&path, bytes).map_err(|error| io_error("write", &path, error))
 }
@@ -530,11 +548,13 @@ pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), Er
 /// network several can come in quick succession; only the latest one matters,
 /// so a table that is still waiting when a newer one arrives is skipped. The
 /// last table is on disk once the writer is dropped.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub struct LocalNamesWriter {
     sender: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 impl LocalNamesWriter {
     /// A writer for the state directory, or `None` for a node without one.
     pub fn start(location: &StateLocation) -> Option<Self> {
@@ -568,6 +588,7 @@ impl LocalNamesWriter {
     }
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 impl Drop for LocalNamesWriter {
     fn drop(&mut self) {
         self.sender.take();
@@ -599,29 +620,12 @@ pub fn load_server_key_next(
         return Ok(None);
     };
     let path = directory.join(SERVER_KEY_NEXT_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("read", &path, error)),
+    let Some(bytes) = read_state_file(&path, "announced server key", MAX_SERVER_KEY_NEXT_BYTES)?
+    else {
+        return Ok(None);
     };
-    if bytes.len() > MAX_SERVER_KEY_NEXT_BYTES {
-        return Err(ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The announced server key file {} is larger than {MAX_SERVER_KEY_NEXT_BYTES} bytes.",
-                path.display()
-            ),
-        ));
-    }
-    let record: ServerKeyNextRecord = serde_json::from_slice(&bytes).map_err(|error| {
-        ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The announced server key file {} could not be parsed: {error}.",
-                path.display()
-            ),
-        )
-    })?;
+    let record: ServerKeyNextRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| parse_error(&path, "announced server key", error))?;
     if record.at == 0 {
         return Err(ErrorObject::new(
             ErrorCode::StateCorrupt,
@@ -639,16 +643,12 @@ pub fn save_server_key_next(
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
-    let bytes = serde_json::to_vec(record).map_err(|_| {
-        ErrorObject::new(
-            ErrorCode::Internal,
-            "The announced server key could not be encoded.",
-        )
-    })?;
-    let path = directory.join(SERVER_KEY_NEXT_FILE);
-    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+    write_state_file(
+        directory,
+        SERVER_KEY_NEXT_FILE,
+        serde_json::to_vec(record),
+        "The announced server key could not be encoded.",
+    )
 }
 
 /// Removes the persisted announced next server key.
@@ -657,6 +657,57 @@ pub fn clear_server_key_next(location: &StateLocation) -> Result<(), ErrorObject
         return Ok(());
     };
     remove_saved_file(directory, SERVER_KEY_NEXT_FILE)
+}
+
+/// Forgets the saved identity (`state.json`, `node.key`, `server-key-next.json`)
+/// only when the `state.json` currently on disk still belongs to `expected`.
+///
+/// Used when the server reports `node_removed` or `node_expired` so a removed
+/// daemon never leaves a stale registration blocking re-login, while also never
+/// deleting a newer identity that a concurrent reinstall already wrote into the
+/// same directory. Saved node preferences (`node-config.json`) and any pinned
+/// network lock (`lock-state.json`) are left untouched.
+#[cfg(feature = "daemon")]
+pub fn clear_identity_if_matches(
+    location: &StateLocation,
+    expected: NodeId,
+) -> Result<bool, ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(false);
+    };
+    let state_path = directory.join(STATE_FILE);
+    match fs::symlink_metadata(&state_path) {
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(ErrorObject::new(
+                ErrorCode::StateCorrupt,
+                format!(
+                    "The state file at {} could not be read: {error}",
+                    state_path.display()
+                ),
+            ))
+        }
+    }
+    let Some(saved) = load(location)? else {
+        return Ok(false);
+    };
+    if saved.node_id != expected {
+        return Ok(false);
+    }
+    // Remove state.json first so an interrupted deletion cannot leave a
+    // state.json without its matching node.key.
+    for name in [
+        STATE_FILE,
+        SERVER_KEY_NEXT_FILE,
+        NODE_KEY_FILE,
+        LOCAL_NAMES_FILE,
+        "cross-org-state.json",
+    ] {
+        remove_saved_file(directory, name)?;
+    }
+    Ok(true)
 }
 
 /// Forgets a registration after an explicit logout that the server accepted.
@@ -675,11 +726,103 @@ pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorOb
         // Keep the constant literal here so SDK builds without the `cross-org`
         // feature still clean up stale connector files on logout.
         "cross-org-state.json",
+        SDK_PID_FILE,
         STATE_FILE,
     ] {
         remove_saved_file(directory, name)?;
     }
     Ok(())
+}
+
+/// An embedded SDK process currently holding a persistent state directory.
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSdkProcess {
+    /// Process identifier recorded in `sdk.pid`, when readable.
+    pub pid: Option<u32>,
+}
+
+/// Held by an embedded SDK node for as long as it uses a state directory.
+///
+/// The operating system releases the underlying file lock when this guard
+/// drops or if the process exits abruptly, so a crashed SDK process never
+/// leaves a false positive behind. The lock file itself is intentionally left
+/// on disk when the guard drops to avoid an unlink race with a newly starting
+/// SDK process on the same directory.
+#[derive(Debug)]
+pub struct SdkProcessLock {
+    _file: fs::File,
+}
+
+#[cfg(feature = "daemon")]
+#[derive(Deserialize)]
+struct SdkLockRecord {
+    pid: u32,
+}
+
+/// Acquires the advisory `sdk.lock` file in `location` for an embedded SDK
+/// node and records the process id in `sdk.pid`. Returns `None` in ephemeral
+/// mode or when the lock cannot be taken.
+pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
+    lock_sdk_directory(location.path()?).ok()
+}
+
+pub(crate) fn lock_sdk_directory(directory: &Path) -> Result<SdkProcessLock, ErrorObject> {
+    create_state_directory(directory)?;
+    let lock_path = directory.join(SDK_LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| io_error("open", &lock_path, error))?;
+    latchet_sys::try_lock_exclusive(&file).map_err(|error| match error {
+        fs::TryLockError::WouldBlock => ErrorObject {
+            code: ErrorCode::AlreadyRunning,
+            message: "Another node is using this state directory.".into(),
+            hint: "Stop that node or choose a different state directory.".into(),
+        },
+        fs::TryLockError::Error(error) => io_error("lock", &lock_path, error),
+    })?;
+    let line = format!("{{\"pid\":{}}}\n", std::process::id());
+    let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
+    Ok(SdkProcessLock { _file: file })
+}
+
+/// Reports an embedded SDK process currently holding `state_dir`, or `None`
+/// when no live SDK process holds its lock.
+#[cfg(feature = "daemon")]
+pub fn active_sdk_process(state_dir: &Path) -> Option<ActiveSdkProcess> {
+    use std::io::Read;
+
+    let lock_path = state_dir.join(SDK_LOCK_FILE);
+    let file = fs::OpenOptions::new().read(true).open(&lock_path).ok()?;
+    match file.try_lock_shared() {
+        Ok(()) => {
+            // A daemon can hold a shared lock. Only an SDK locks exclusively.
+            let _ = file.unlock();
+            None
+        }
+        Err(fs::TryLockError::WouldBlock) => {
+            let pid = fs::OpenOptions::new()
+                .read(true)
+                .open(state_dir.join(SDK_PID_FILE))
+                .ok()
+                .and_then(|mut pid_file| {
+                    let mut raw = Vec::new();
+                    pid_file
+                        .by_ref()
+                        .take(MAX_SDK_PID_BYTES as u64)
+                        .read_to_end(&mut raw)
+                        .ok()
+                        .and_then(|_| serde_json::from_slice::<SdkLockRecord>(&raw).ok())
+                        .map(|record| record.pid)
+                });
+            Some(ActiveSdkProcess { pid })
+        }
+        Err(fs::TryLockError::Error(_)) => None,
+    }
 }
 
 fn remove_saved_file(directory: &Path, name: &str) -> Result<(), ErrorObject> {
@@ -700,8 +843,7 @@ pub fn load_or_create_identity(location: &StateLocation) -> Result<Arc<Identity>
             .map(Arc::new)
             .map_err(|error| tls_error(&error));
     };
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
+    create_state_directory(directory)?;
     let path = directory.join(NODE_KEY_FILE);
     sys::secure_existing_node_key(&path)
         .map_err(|error| io_error("secure the node key", &path, error))?;
@@ -756,6 +898,48 @@ fn check_private(path: &Path) -> Result<(), ErrorObject> {
     )))
 }
 
+fn read_state_file(path: &Path, name: &str, limit: usize) -> Result<Option<Vec<u8>>, ErrorObject> {
+    match fs::read(path) {
+        Ok(bytes) if bytes.len() <= limit => Ok(Some(bytes)),
+        Ok(_) => Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The {name} file {} is larger than {limit} bytes.",
+                path.display()
+            ),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error("read", path, error)),
+    }
+}
+
+fn write_state_file(
+    directory: &Path,
+    file: &str,
+    encoded: serde_json::Result<Vec<u8>>,
+    encoding_error: &str,
+) -> Result<(), ErrorObject> {
+    create_state_directory(directory)?;
+    let bytes = encoded.map_err(|_| ErrorObject::new(ErrorCode::Internal, encoding_error))?;
+    let path = directory.join(file);
+    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+}
+
+fn parse_error(path: &Path, name: &str, error: serde_json::Error) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::StateCorrupt,
+        format!(
+            "The {name} file {} could not be parsed: {error}.",
+            path.display()
+        ),
+    )
+}
+
+fn create_state_directory(directory: &Path) -> Result<(), ErrorObject> {
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))
+}
+
 fn io_error(action: &str, path: &Path, error: io::Error) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::IoError,
@@ -797,6 +981,7 @@ mod tests {
             name: NodeName::parse("laptop").expect("name"),
             control: "control.example:7000".to_owned(),
             control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
+            control_primary: Some("198.51.100.7:7000".to_owned()),
             server_key: key(2),
             network: Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
@@ -827,7 +1012,7 @@ mod tests {
     /// a change that cannot be read that way raises [`STATE_VERSION`].
     const STATE_LAYOUTS: &[(u32, &str)] = &[(
         1,
-        "control control_fallbacks lock_required name network network.id network.suffix node_id server_key version",
+        "control control_fallbacks control_primary lock_required name network network.id network.suffix node_id server_key version",
     )];
 
     #[test]
@@ -911,6 +1096,9 @@ mod tests {
         old.as_object_mut()
             .expect("object")
             .remove("control_fallbacks");
+        old.as_object_mut()
+            .expect("object")
+            .remove("control_primary");
         fs::write(
             path.join(STATE_FILE),
             serde_json::to_vec(&old).expect("encode"),
@@ -918,9 +1106,14 @@ mod tests {
         .expect("write");
         let loaded = load(&location).expect("load").expect("state");
         assert!(loaded.control_fallbacks.is_empty());
+        assert!(loaded.control_primary.is_none());
         let endpoints = loaded.endpoints().expect("endpoints");
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].to_string(), "control.example:7000");
+        assert_eq!(
+            loaded.primary_endpoint().expect("primary").to_string(),
+            "control.example:7000"
+        );
         let _ = fs::remove_dir_all(&path);
     }
 
@@ -1024,12 +1217,19 @@ mod tests {
             local_proxy: Some("127.0.0.1:7378".parse().expect("addr")),
             local_block: Some("198.19.0.0".parse().expect("block")),
             local_addr_seed: Some([0xab; 16]),
+            relay: Some(false),
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);
+        assert!(!load_preferences(&location)
+            .expect("load every")
+            .relay_enabled());
         // A new registration of the same key keeps the choice; logging out forgets it.
         clear_registration(&location).expect("logout");
         assert!(!load_preferences(&location).expect("after logout").router);
+        assert!(load_preferences(&location)
+            .expect("after logout")
+            .relay_enabled());
         // A member this release does not know came from a newer one: a rollback
         // still reads the file and ignores it.
         fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":true,\"x\":1}").expect("write");
@@ -1171,6 +1371,7 @@ mod tests {
         clear_server_key_next(&location).expect("clear is a no-op");
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_address_seed_is_random_and_kept() {
         let path = directory("local-seed");
@@ -1200,6 +1401,7 @@ mod tests {
         let _ = fs::remove_dir_all(&elsewhere);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn reading_the_seed_writes_nothing_until_the_block_is_kept() {
         let path = directory("local-seed-read");
@@ -1217,6 +1419,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn a_damaged_preferences_file_is_not_written_over_for_the_seed() {
         let path = directory("local-seed-damaged");
@@ -1235,6 +1438,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_names_file_is_bounded_and_cleared_on_logout() {
         let path = directory("local-names");
@@ -1265,6 +1469,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_names_writer_leaves_the_latest_table_on_disk() {
         let path = directory("local-names-writer");
@@ -1278,6 +1483,59 @@ mod tests {
             load_local_names(&location).expect("load").as_deref(),
             Some(&b"table 49"[..])
         );
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn clear_identity_if_matches_only_removes_matching_identity_and_keeps_preferences() {
+        let path = directory("clear-identity-match");
+        let location = StateLocation::directory(&path);
+        let identity = load_or_create_identity(&location).expect("identity");
+        let node_id = NodeId::from_bytes(identity.node_key());
+        let mut saved = sample_state();
+        saved.node_id = node_id;
+        save(&location, &saved).expect("save state");
+        save_preferences(
+            &location,
+            &NodePreferences {
+                router: true,
+                ..NodePreferences::default()
+            },
+        )
+        .expect("save prefs");
+
+        let other = NodeId::from_bytes([0xEE; 32]);
+        assert!(!clear_identity_if_matches(&location, other).expect("mismatch"));
+        assert!(path.join(STATE_FILE).exists());
+        assert!(path.join(NODE_KEY_FILE).exists());
+
+        assert!(clear_identity_if_matches(&location, node_id).expect("match"));
+        assert!(!path.join(STATE_FILE).exists());
+        assert!(!path.join(NODE_KEY_FILE).exists());
+        assert!(path.join(NODE_CONFIG_FILE).exists());
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn sdk_process_lock_tracks_live_owner_and_ignores_stale_files() {
+        let path = directory("sdk-lock");
+        let location = StateLocation::directory(&path);
+        assert_eq!(active_sdk_process(&path), None);
+        assert!(acquire_sdk_lock(&StateLocation::Memory).is_none());
+
+        let held = acquire_sdk_lock(&location).expect("acquire sdk.lock");
+        let active = active_sdk_process(&path).expect("active SDK lock detected");
+        assert_eq!(active.pid, Some(std::process::id()));
+
+        drop(held);
+        assert_eq!(active_sdk_process(&path), None);
+
+        // Unlocked lock/pid files left over from a crash must not report an active process.
+        fs::write(path.join(SDK_LOCK_FILE), "").expect("write stale lock");
+        fs::write(path.join(SDK_PID_FILE), "{\"pid\":999999}\n").expect("write stale pid");
+        assert_eq!(active_sdk_process(&path), None);
         let _ = fs::remove_dir_all(&path);
     }
 }

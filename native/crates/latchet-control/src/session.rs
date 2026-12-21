@@ -9,20 +9,32 @@ use std::time::{Duration, Instant};
 
 use latchet_core::tls::NodeKey;
 use latchet_proto::control::{
-    check_register_protocol_with, encode_frame, EmptyParams, FrameDecoder, Method, PushEvent,
-    RegisterParams, Request, RequestError, Response, SetEndpointsParams, SetServicesParams,
+    check_register_protocol_with, encode_frame, EmptyParams, FrameDecoder, Method,
+    PeerRelayWakeParams, PushEvent, RegisterParams, ReportPathsParams, Request, RequestError,
+    Response, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
-use tracing::debug;
+use tracing::{debug, warn};
 
-use super::{ControlServer, Handler, NetmapPush, NetmapRequest, PendingRegistration};
+use super::{
+    ActiveSession, ControlServer, Handler, NetmapPush, NetmapRequest, PendingRegistration,
+};
+
+/// Operator notice attached to `RegisterResult` when another active session
+/// already holds the same node key. Never revokes any node.
+const DUPLICATE_KEY_NOTICE: &str = "Duplicate node key detected: another active process is already connected with this key. Stop the duplicate daemon or wipe one state directory and rejoin.";
+
+/// An existing same-host session that sent traffic within this window is
+/// treated as live rather than a stale half-open handover socket.
+const DUPLICATE_ACTIVITY_WINDOW: Duration = Duration::from_secs(30);
 
 /// A per-connection protocol state.
 pub(super) struct Session {
+    pub(super) session_id: u64,
     pub(super) key: NodeKey,
     pub(super) peer: SocketAddr,
     pub(super) tls: TlsStream<TcpStream>,
@@ -32,6 +44,7 @@ pub(super) struct Session {
     /// counts it as a live control connection and the disconnect callback takes
     /// its turn in the per-node count.
     pub(super) counted: bool,
+    pub(super) duplicate_warned: bool,
     pub(super) watching: bool,
     map_requested: bool,
     first_map: bool,
@@ -41,6 +54,16 @@ pub(super) struct Session {
     pub(super) pings: RateLimiter,
     /// Spaces out `netmap_resync` requests from this connection.
     pub(super) resync: RateLimiter,
+    /// Spaces out `list_access_requests` requests from this connection.
+    pub(super) list_access_requests: RateLimiter,
+    /// Spaces out `set_peer_relay` requests from this connection.
+    pub(super) set_peer_relay_limit: RateLimiter,
+    /// Spaces out `report_paths` requests from this connection.
+    pub(super) report_paths_limit: RateLimiter,
+    /// Per-`(relay, peer)` and per-minute limiter for `peer_relay_wake`.
+    pub(super) wake_limit: crate::peer_relay::WakeRateLimiter,
+    /// True once this connection announced `set_peer_relay { capable: true }`.
+    pub(super) peer_relay_capable: bool,
     /// True while the node needs a whole map whatever the versions say.
     ///
     /// Set by `netmap_resync` and cleared once a map has been sent: the resync is
@@ -96,14 +119,21 @@ impl Stages {
 }
 
 impl Session {
-    pub(super) fn new(key: NodeKey, peer: SocketAddr, tls: TlsStream<TcpStream>) -> Self {
+    pub(super) fn new(
+        session_id: u64,
+        key: NodeKey,
+        peer: SocketAddr,
+        tls: TlsStream<TcpStream>,
+    ) -> Self {
         Self {
+            session_id,
             key,
             peer,
             tls,
             decoder: FrameDecoder::new(),
             registered: false,
             counted: false,
+            duplicate_warned: false,
             watching: false,
             map_requested: false,
             first_map: true,
@@ -112,6 +142,11 @@ impl Session {
             last_report: None,
             pings: RateLimiter::new(super::limits::PING_BURST, super::limits::PING_REFILL),
             resync: RateLimiter::new(1, super::limits::NETMAP_RESYNC_INTERVAL),
+            list_access_requests: RateLimiter::new(1, super::limits::LIST_ACCESS_REQUESTS_INTERVAL),
+            set_peer_relay_limit: RateLimiter::new(2, super::limits::SET_PEER_RELAY_INTERVAL),
+            report_paths_limit: RateLimiter::new(1, super::limits::REPORT_PATHS_INTERVAL),
+            wake_limit: crate::peer_relay::WakeRateLimiter::default(),
+            peer_relay_capable: false,
             force_full: false,
             stages: Stages::new(),
         }
@@ -211,6 +246,10 @@ impl<H: Handler> ControlServer<H> {
         };
 
         let mut netmap_version = self.handler.subscribe(&network);
+        let mut access_updates = self
+            .handler
+            .subscribe_access_requests(&network, session.key);
+        let mut peer_relay_rx = self.handler.subscribe_peer_relay(&network, session.key);
         let mut network_closed = false;
         let mut building = None;
         let mut push_at: Option<Instant> = None;
@@ -352,6 +391,38 @@ impl<H: Handler> ControlServer<H> {
                             ));
                     }
                 }
+                // Only push access_request_update after watch_netmap has been answered,
+                // because 0.2.x nodes reject push events arriving before watch_netmap.
+                // write_netmap writes all netmap_part frames atomically before returning
+                // to this select, so updates are never interleaved inside a part sequence.
+                update = async {
+                    match &mut access_updates {
+                        Some(rx) => rx.recv().await,
+                        None => wait_forever().await,
+                    }
+                }, if session.watching && access_updates.is_some() => {
+                    match update {
+                        Some(update) => {
+                            if update.validate().is_ok() {
+                                session
+                                    .push_event(PushEvent::AccessRequestUpdate(Box::new(update)))
+                                    .await?;
+                            }
+                        }
+                        None => {
+                            access_updates = None;
+                        }
+                    }
+                }
+                event = recv_peer_relay(&mut peer_relay_rx),
+                    if session.watching && !session.first_map && session.peer_relay_capable && !network_closed =>
+                {
+                    if let Some(event) = event {
+                        session.push_event(event).await?;
+                    } else {
+                        peer_relay_rx = None;
+                    }
+                }
             }
         }
     }
@@ -470,12 +541,13 @@ impl<H: Handler> ControlServer<H> {
                 return Err(ConnectionError::ProtocolViolation);
             }
         };
+        let hostname = params.hostname.clone();
         match self
             .handler
             .register(session.key, params, session.peer)
             .await
         {
-            Ok(result) => {
+            Ok(mut result) => {
                 // The connection registered, so it stops being one of the ones
                 // waiting for a register.
                 pending.registered();
@@ -483,22 +555,63 @@ impl<H: Handler> ControlServer<H> {
                 // the per-node limit refuses it below: the disconnect callback
                 // has to take the same connection out of the count.
                 session.counted = true;
-                let too_many = {
+                let (too_many, duplicate_peer, active_count) = {
                     let mut map = self.connections.lock().unwrap();
-                    let count = map.entry(session.key).or_insert(0);
-                    *count = count.saturating_add(1);
-                    if *count > self.config.max_connections_per_node {
-                        *count = count.saturating_sub(1);
-                        true
+                    let sessions = map.entry(session.key).or_default();
+                    if sessions.len() >= self.config.max_connections_per_node as usize {
+                        (true, None, sessions.len())
                     } else {
-                        false
+                        let duplicate_peer = sessions
+                            .iter()
+                            .find(|existing| {
+                                existing.peer_ip != session.peer.ip()
+                                    || existing.hostname != hostname
+                                    || existing.last_activity.elapsed() < DUPLICATE_ACTIVITY_WINDOW
+                            })
+                            .map(|existing| (existing.peer_ip, existing.hostname.clone()));
+                        sessions.push(ActiveSession {
+                            id: session.session_id,
+                            peer_ip: session.peer.ip(),
+                            hostname,
+                            last_activity: Instant::now(),
+                        });
+                        (false, duplicate_peer, sessions.len())
                     }
                 };
                 if too_many {
+                    warn!(
+                        node = %short_key(&session.key),
+                        peer = %session.peer,
+                        active_connections = active_count,
+                        "rejecting extra control connection for node key already at connection limit (possible duplicate node key)"
+                    );
                     let _ = session
-                        .respond_error(request.id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .respond_error(
+                            request.id,
+                            ErrorObject::new(
+                                ErrorCode::RateLimited,
+                                "This node key already has too many active control connections (possible duplicate node key).",
+                            )
+                            .with_hint(
+                                "Check whether two processes or state directories share the same node.key. Each machine or daemon must use its own state directory and identity.",
+                            ),
+                        )
                         .await;
                     return Err(ConnectionError::TooManyConnections);
+                }
+                if let Some((existing_peer, existing_hostname)) = duplicate_peer {
+                    session.duplicate_warned = true;
+                    warn!(
+                        node = %short_key(&session.key),
+                        peer = %session.peer,
+                        existing_peer = %existing_peer,
+                        existing_hostname = %existing_hostname,
+                        active_connections = active_count,
+                        "duplicate node key detected: another active control session already holds this key"
+                    );
+                    if result.notice.is_none() {
+                        result.notice = Some(DUPLICATE_KEY_NOTICE.to_owned());
+                    }
                 }
                 session.registered = true;
                 let response = Response::ok_with(request.id, &result)
@@ -562,6 +675,23 @@ impl<H: Handler> ControlServer<H> {
             }
         };
         let id = request.id;
+        {
+            let mut map = self.connections.lock().unwrap();
+            if let Some(sessions) = map.get_mut(&session.key) {
+                if let Some(active) = sessions.iter_mut().find(|s| s.id == session.session_id) {
+                    active.last_activity = Instant::now();
+                }
+                if sessions.len() > 1 && !session.duplicate_warned {
+                    session.duplicate_warned = true;
+                    warn!(
+                        node = %short_key(&session.key),
+                        peer = %session.peer,
+                        active_connections = sessions.len(),
+                        "duplicate node key detected: concurrent control sessions are both actively sending requests"
+                    );
+                }
+            }
+        }
         match request.method {
             Method::Register => {
                 // A second register on one connection is a protocol error.
@@ -699,6 +829,90 @@ impl<H: Handler> ControlServer<H> {
                 session.map_requested = true;
                 Ok(())
             }
+            Method::SetPeerRelay => {
+                let params = match request.decode_params::<SetPeerRelayParams>() {
+                    Ok(params) => params,
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = params.validate() {
+                    session.respond_error(id, error).await?;
+                    return Ok(());
+                }
+                if !session.set_peer_relay_limit.try_acquire(Instant::now()) {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                match self
+                    .handler
+                    .set_peer_relay(session.key, params, session.peer)
+                    .await
+                {
+                    Ok(()) => {
+                        session.peer_relay_capable = true;
+                        session.respond(Response::ok(id)).await?;
+                    }
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                    }
+                }
+                Ok(())
+            }
+            Method::ReportPaths => {
+                let params = match request.decode_params::<ReportPathsParams>() {
+                    Ok(params) => params,
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = params.validate() {
+                    session.respond_error(id, error).await?;
+                    return Ok(());
+                }
+                if !session.report_paths_limit.try_acquire(Instant::now()) {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                match self.handler.report_paths(session.key, params).await {
+                    Ok(()) => session.respond(Response::ok(id)).await?,
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::PeerRelayWake => {
+                let params = match request.decode_params::<PeerRelayWakeParams>() {
+                    Ok(params) => params,
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = params.validate() {
+                    session.respond_error(id, error).await?;
+                    return Ok(());
+                }
+                if !session
+                    .wake_limit
+                    .try_acquire(params.relay, params.peer, Instant::now())
+                {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                match self.handler.peer_relay_wake(session.key, params).await {
+                    Ok(()) => session.respond(Response::ok(id)).await?,
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
             Method::Pause => {
                 if request.decode_params::<EmptyParams>().is_err() {
                     session
@@ -727,6 +941,49 @@ impl<H: Handler> ControlServer<H> {
                     Ok(())
                 }
             },
+            Method::RequestAccess => {
+                match request.decode_params::<latchet_proto::control::RequestAccessParams>() {
+                    Ok(params) => {
+                        if let Err(error) = params.validate() {
+                            session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        match self.handler.request_access(session.key, params).await {
+                            Ok(result) => {
+                                let response = Response::ok_with(id, &result)
+                                    .map_err(|_| ConnectionError::Encoding)?;
+                                session.respond(response).await?;
+                            }
+                            Err(error) => session.respond_error(id, error).await?,
+                        }
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::ListAccessRequests => {
+                if request.decode_params::<EmptyParams>().is_err() {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
+                        .await?;
+                    return Ok(());
+                }
+                if !session.list_access_requests.try_acquire(Instant::now()) {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                match self.handler.list_access_requests(session.key).await {
+                    Ok(result) => {
+                        let response = Response::ok_with(id, &result)
+                            .map_err(|_| ConnectionError::Encoding)?;
+                        session.respond(response).await?;
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
         }
     }
 
@@ -966,6 +1223,15 @@ fn release_per_minute<K: std::hash::Hash + Eq>(
 ) {
     if let Some(entry) = map.get_mut(key) {
         entry.0 = entry.0.saturating_sub(1);
+    }
+}
+
+async fn recv_peer_relay(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<PushEvent>>,
+) -> Option<PushEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => wait_forever().await,
     }
 }
 

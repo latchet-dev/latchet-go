@@ -12,15 +12,19 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::Ipv4Addr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use latchet_proto::control::{
-    encode_request_frame, ConnectionEvent, EmptyParams, FrameDecoder, Method, MintChildKeyParams,
-    MintChildKeyResult, PushEvent, RegisterLock, RegisterParams, RegisterResult,
-    ReportEventsParams, ServerFrame, SetEndpointsParams, SetServicesParams,
+    encode_request_frame, AccessRequestUpdate, ConnectionEvent, DirectPeerPath, EmptyParams,
+    FrameDecoder, ListAccessRequestsResult, Method, MintChildKeyParams, MintChildKeyResult,
+    PeerRelayPunchEvent, PeerRelaysEvent, PushEvent, RegisterLock, RegisterParams, RegisterResult,
+    ReportEventsParams, RequestAccessParams, RequestAccessResult, ServerFrame, SetEndpointsParams,
+    SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NodeId, NodeName, Tag};
@@ -72,8 +76,36 @@ pub const FIRST_RECONNECT_SPREAD_MS: u64 = 5_000;
 pub const MAX_BACKOFF_SECS: u64 = 60;
 /// Uniform jitter applied to every delay after the first, in percent.
 pub const JITTER_PERCENT: u64 = 20;
+/// How long a working backup control endpoint is tried before the primary
+/// endpoint on reconnects before falling back to canonical order.
+pub const BACKUP_STICKY_DURATION: Duration = Duration::from_secs(300);
+/// How often a node connected through a backup control endpoint probes the
+/// primary control endpoint in the background to switch back once it recovers.
+pub const PRIMARY_PROBE_INTERVAL: Duration = Duration::from_secs(300);
+/// Optional environment variable overriding [`PRIMARY_PROBE_INTERVAL`] in
+/// seconds (`1..=86400`), for lab verification and operator tuning.
+const PRIMARY_PROBE_SECS_ENV: &str = "LATCHET_CONTROL_PRIMARY_PROBE_SECS";
 /// Size of the buffer used to read frames from the socket.
 const READ_BUFFER: usize = 8192;
+
+fn default_primary_probe_interval() -> Duration {
+    std::env::var(PRIMARY_PROBE_SECS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| (1..=86_400).contains(secs))
+        .map(Duration::from_secs)
+        .unwrap_or(PRIMARY_PROBE_INTERVAL)
+}
+
+fn dedup_endpoints(list: Vec<ControlEndpoint>) -> Vec<ControlEndpoint> {
+    let mut out = Vec::with_capacity(list.len());
+    for endpoint in list {
+        if !out.contains(&endpoint) {
+            out.push(endpoint);
+        }
+    }
+    out
+}
 
 /// The error for a control plane that negotiated no control channel ALPN.
 ///
@@ -149,6 +181,12 @@ pub enum ControlEvent {
     ServerKeyPinned(NodeId),
     /// The key exchange group the control connection just negotiated.
     KeyExchange(Option<String>),
+    /// A decision update for an access request submitted by this node.
+    AccessRequestUpdate(Box<AccessRequestUpdate>),
+    /// Assigned peer relays and host authorization from the control plane.
+    PeerRelays(Box<PeerRelaysEvent>),
+    /// NAT punch or wake coordination event for peer relays.
+    PeerRelayPunch(Box<PeerRelayPunchEvent>),
 }
 
 /// Largest number of non-map events held for an application that is not
@@ -212,12 +250,13 @@ impl Outbox {
     /// Returns false when the application dropped its receiver, which the
     /// client reports as a stop.
     fn flush(&mut self, events: &mpsc::Sender<ControlEvent>) -> bool {
-        while let Some(event) = self.queue.front() {
-            match events.try_send(event.clone()) {
-                Ok(()) => {
-                    self.queue.pop_front();
+        while let Some(event) = self.queue.pop_front() {
+            match events.try_send(event) {
+                Ok(()) => {}
+                Err(TrySendError::Full(event)) => {
+                    self.queue.push_front(event);
+                    return true;
                 }
-                Err(TrySendError::Full(_)) => return true,
                 Err(TrySendError::Closed(_)) => {
                     self.closed = true;
                     return false;
@@ -225,9 +264,13 @@ impl Outbox {
             }
         }
         crate::shrink_deque_if_empty(&mut self.queue, 16);
-        if let Some(map) = self.map.as_ref() {
-            match events.try_send(ControlEvent::Netmap(map.clone())) {
-                Ok(()) => self.map = None,
+        if let Some(map) = self.map.take() {
+            match events.try_send(ControlEvent::Netmap(map)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(ControlEvent::Netmap(map))) => {
+                    self.map = Some(map);
+                    return true;
+                }
                 Err(TrySendError::Full(_)) => return true,
                 Err(TrySendError::Closed(_)) => {
                     self.closed = true;
@@ -267,6 +310,9 @@ enum Attempt {
     Paused,
     /// A permanent error: the whole task stops.
     Permanent(ErrorObject),
+    /// The background probe established an authenticated TLS 1.3 connection to
+    /// the primary control endpoint; switch over without reconnect backoff.
+    SwitchToPrimary(StagedPrimary),
     /// A transient error: the task reconnects.
     Transient {
         /// Whether registration succeeded before the error.
@@ -275,6 +321,21 @@ enum Attempt {
         code: Option<ErrorCode>,
         cause: RetryCause,
     },
+}
+
+/// An authenticated primary control connection handed off from a background
+/// probe to replace an active backup session.
+struct StagedPrimary {
+    endpoint: ControlEndpoint,
+    tls: Box<tokio_rustls::client::TlsStream<TcpStream>>,
+    matched: Option<NodeId>,
+    previous: ControlEndpoint,
+}
+
+struct TransportParams {
+    server_keys: Arc<ServerKeyTrust>,
+    identity: Arc<Identity>,
+    proxy: Option<Arc<ProxySettings>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -406,6 +467,13 @@ pub struct ControlConfig {
     /// None in an unlocked network, which is every network that was not
     /// initialised with a network key.
     pub lock_proof: Option<RegisterLock>,
+    /// Backup endpoint to try first when starting from saved state after a
+    /// previous failover, while keeping `endpoint` as the canonical primary.
+    pub preferred_endpoint: Option<ControlEndpoint>,
+    /// How long a working backup endpoint stays preferred on reconnects.
+    pub backup_sticky_duration: Duration,
+    /// How often to probe the primary endpoint while connected via a backup.
+    pub primary_probe_interval: Duration,
 }
 
 impl ControlConfig {
@@ -429,6 +497,9 @@ impl ControlConfig {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             proxy: None,
             lock_proof: None,
+            preferred_endpoint: None,
+            backup_sticky_duration: BACKUP_STICKY_DURATION,
+            primary_probe_interval: default_primary_probe_interval(),
         }
     }
 
@@ -464,6 +535,9 @@ impl ControlConfig {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             proxy: None,
             lock_proof: None,
+            preferred_endpoint: None,
+            backup_sticky_duration: BACKUP_STICKY_DURATION,
+            primary_probe_interval: default_primary_probe_interval(),
         }
     }
 
@@ -482,6 +556,25 @@ impl ControlConfig {
     /// Attaches the additional control endpoints of a multi-address token.
     pub fn with_additional_endpoints(mut self, endpoints: Vec<ControlEndpoint>) -> Self {
         self.additional_endpoints = endpoints;
+        self
+    }
+
+    /// Sets an initially preferred backup endpoint while keeping `endpoint` as
+    /// the canonical primary.
+    pub fn with_preferred_endpoint(mut self, endpoint: Option<ControlEndpoint>) -> Self {
+        self.preferred_endpoint = endpoint;
+        self
+    }
+
+    /// Overrides how long a working backup endpoint stays preferred on reconnects.
+    pub fn with_backup_sticky_duration(mut self, duration: Duration) -> Self {
+        self.backup_sticky_duration = duration;
+        self
+    }
+
+    /// Overrides how often the primary endpoint is probed while on a backup.
+    pub fn with_primary_probe_interval(mut self, interval: Duration) -> Self {
+        self.primary_probe_interval = interval;
         self
     }
 
@@ -594,6 +687,39 @@ impl ControlHandle {
             .map(|_| ())
     }
 
+    /// Declares peer-relay capability and whether this node offers to host peer relays.
+    pub async fn set_peer_relay(&self, capable: bool, offer_host: bool) -> Result<(), ErrorObject> {
+        let params = encode_set_peer_relay_params(capable, offer_host)?;
+        self.request_raw(Method::SetPeerRelay, params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Reports verified direct peer paths and platform UDP relay reachability.
+    pub async fn report_paths(
+        &self,
+        direct_peers: Vec<DirectPeerPath>,
+        udp_relay_ok: bool,
+    ) -> Result<(), ErrorObject> {
+        let params = encode_report_paths_params(&direct_peers, udp_relay_ok)?;
+        self.request_raw(Method::ReportPaths, params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Requests control-plane NAT punch / wake coordination for peer relay `relay` and `peer`.
+    pub async fn peer_relay_wake(
+        &self,
+        relay: NodeId,
+        peer: NodeId,
+        nonce: String,
+    ) -> Result<(), ErrorObject> {
+        let params = encode_peer_relay_wake_params(relay, peer, &nonce)?;
+        self.request_raw(Method::PeerRelayWake, params)
+            .await
+            .map(|_| ())
+    }
+
     /// Mints a narrower, shorter lived join key for a child node.
     ///
     /// The request is answered by the control plane, which checks it against the
@@ -620,6 +746,38 @@ impl ControlHandle {
         })
     }
 
+    /// Submits an access request to the control plane for administrator review.
+    pub async fn request_access(
+        &self,
+        params: RequestAccessParams,
+    ) -> Result<RequestAccessResult, ErrorObject> {
+        params.validate()?;
+        let raw = self.request(Method::RequestAccess, &params).await?;
+        let parsed: RequestAccessResult = serde_json::from_str(raw.get()).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "The control server returned an invalid access request response.",
+            )
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Lists this node's own access requests from the control plane.
+    pub async fn list_access_requests(&self) -> Result<ListAccessRequestsResult, ErrorObject> {
+        let raw = self
+            .request(Method::ListAccessRequests, &EmptyParams {})
+            .await?;
+        let parsed: ListAccessRequestsResult = serde_json::from_str(raw.get()).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "The control server returned an invalid access request list.",
+            )
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
     /// Logs out and stops the client task.
     pub async fn logout(&self) -> Result<(), ErrorObject> {
         let (reply, wait) = oneshot::channel();
@@ -644,6 +802,21 @@ impl ControlHandle {
         });
     }
 
+    pub(crate) async fn request_raw(
+        &self,
+        method: Method,
+        params: Box<RawValue>,
+    ) -> Result<Box<RawValue>, ErrorObject> {
+        let (reply, wait) = oneshot::channel();
+        self.send(Command::Request {
+            method,
+            params,
+            reply,
+        })
+        .await?;
+        wait_for(wait).await
+    }
+
     async fn request<T: Serialize>(
         &self,
         method: Method,
@@ -655,14 +828,7 @@ impl ControlHandle {
                 "The request parameters could not be encoded.",
             )
         })?;
-        let (reply, wait) = oneshot::channel();
-        self.send(Command::Request {
-            method,
-            params,
-            reply,
-        })
-        .await?;
-        wait_for(wait).await
+        self.request_raw(method, params).await
     }
 
     async fn send(&self, command: Command) -> Result<(), ErrorObject> {
@@ -673,6 +839,127 @@ impl ControlHandle {
             )
         })
     }
+}
+
+#[inline(never)]
+fn raw_json_params(json: String) -> Result<Box<RawValue>, ErrorObject> {
+    RawValue::from_string(json).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::Internal,
+            "The request parameters could not be encoded.",
+        )
+    })
+}
+
+#[inline(never)]
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for chunk in bytes.chunks(32) {
+        for (i, &b) in chunk.iter().enumerate() {
+            buf[i * 2] = HEX[(b >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..chunk.len() * 2]) {
+            out.push_str(s);
+        }
+    }
+}
+
+#[inline(never)]
+fn push_u16(out: &mut String, mut val: u16) {
+    let mut buf = [0u8; 5];
+    let mut i = 5;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn encode_set_peer_relay_params(
+    capable: bool,
+    offer_host: bool,
+) -> Result<Box<RawValue>, ErrorObject> {
+    let s = match (capable, offer_host) {
+        (true, true) => "{\"capable\":true,\"offer_host\":true}",
+        (true, false) => "{\"capable\":true,\"offer_host\":false}",
+        (false, true) => "{\"capable\":false,\"offer_host\":true}",
+        (false, false) => "{\"capable\":false,\"offer_host\":false}",
+    };
+    raw_json_params(s.to_owned())
+}
+
+#[inline(never)]
+pub(crate) fn encode_report_paths_params(
+    direct_peers: &[DirectPeerPath],
+    udp_relay_ok: bool,
+) -> Result<Box<RawValue>, ErrorObject> {
+    let mut json = String::with_capacity(40 + direct_peers.len() * 88);
+    json.push_str("{\"direct_peers\":[");
+    for (i, entry) in direct_peers.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str("{\"peer\":\"");
+        push_hex(&mut json, entry.peer.as_bytes());
+        json.push_str("\",\"rtt_ms\":");
+        push_u16(&mut json, entry.rtt_ms);
+        json.push('}');
+    }
+    json.push_str("],\"udp_relay_ok\":");
+    json.push_str(if udp_relay_ok { "true" } else { "false" });
+    json.push('}');
+    raw_json_params(json)
+}
+
+#[inline(never)]
+pub(crate) fn encode_peer_relay_wake_params(
+    relay: NodeId,
+    peer: NodeId,
+    nonce: &str,
+) -> Result<Box<RawValue>, ErrorObject> {
+    let mut json = String::with_capacity(180);
+    json.push_str("{\"relay\":\"");
+    push_hex(&mut json, relay.as_bytes());
+    json.push_str("\",\"peer\":\"");
+    push_hex(&mut json, peer.as_bytes());
+    json.push_str("\",\"nonce\":\"");
+    for b in nonce.bytes() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "invalid wake nonce",
+            ));
+        }
+    }
+    json.push_str(nonce);
+    json.push_str("\"}");
+    raw_json_params(json)
+}
+
+#[inline(never)]
+pub(crate) fn encode_peer_relay_wake_nonce_params(
+    relay: NodeId,
+    peer: NodeId,
+    nonce: latchet_proto::relay::Nonce,
+) -> Result<Box<RawValue>, ErrorObject> {
+    let mut json = String::with_capacity(180);
+    json.push_str("{\"relay\":\"");
+    push_hex(&mut json, relay.as_bytes());
+    json.push_str("\",\"peer\":\"");
+    push_hex(&mut json, peer.as_bytes());
+    json.push_str("\",\"nonce\":\"");
+    push_hex(&mut json, &nonce);
+    json.push_str("\"}");
+    raw_json_params(json)
 }
 
 async fn wait_for(
@@ -713,47 +1000,91 @@ pub struct ControlClient {
     registered_once: bool,
     /// The lock proof, taken from the config and sent once.
     lock_proof: Option<RegisterLock>,
-    /// Index of the endpoint that answered last, if any.
+    /// Canonical ordered control endpoints; index 0 is the primary endpoint.
     ///
-    /// A network may be reachable through more than one control address. The
-    /// address that worked is tried first on the next connection, so a
-    /// reconnecting node does not pay a timeout on the addresses that do not
-    /// answer from where it is now; the rest follow in the token's order. The
-    /// index is an index into the token's endpoint list, which never changes
-    /// for one client.
-    last_good: Option<usize>,
+    /// Updated in place whenever a `register` response carries a valid
+    /// `control_endpoints` list so a running client learns newly added backup
+    /// entries without needing a restart.
+    endpoints: Vec<ControlEndpoint>,
+    /// Working backup endpoint remembered for [`ControlConfig::backup_sticky_duration`].
+    ///
+    /// None when the primary endpoint is active or no backup has succeeded.
+    sticky: Option<(ControlEndpoint, Instant)>,
+    /// Last endpoint that successfully registered, so the fallback warning is
+    /// logged once per transition onto a backup rather than repeated on every
+    /// reconnect while sticky.
+    last_connected: Option<ControlEndpoint>,
 }
 
 impl ControlClient {
     /// Creates a client for one network.
     pub fn new(config: ControlConfig) -> Self {
         let lock_proof = config.lock_proof.clone();
+        let endpoints = dedup_endpoints(
+            std::iter::once(config.endpoint.clone())
+                .chain(config.additional_endpoints.iter().cloned())
+                .collect(),
+        );
+        let sticky = config
+            .preferred_endpoint
+            .as_ref()
+            .filter(|preferred| {
+                Some(*preferred) != endpoints.first() && endpoints.contains(*preferred)
+            })
+            .cloned()
+            .map(|preferred| (preferred, Instant::now()));
         Self {
             config,
             registered_once: false,
             lock_proof,
-            last_good: None,
+            endpoints,
+            sticky,
+            last_connected: None,
         }
     }
 
-    /// Every control endpoint in the token's order: the primary one first.
+    /// Every control endpoint in canonical order: the primary one first.
     fn endpoints(&self) -> Vec<ControlEndpoint> {
-        std::iter::once(self.config.endpoint.clone())
-            .chain(self.config.additional_endpoints.iter().cloned())
-            .collect()
+        self.endpoints.clone()
     }
 
     /// The order to try the endpoints in for one connection attempt.
     ///
-    /// The address that worked last time comes first, then the token's order.
-    /// An index that no longer exists (a client rebuilt with a shorter list)
-    /// falls back to the token's order.
-    fn attempt_order(&self, count: usize) -> Vec<usize> {
-        match self.last_good {
-            Some(last) if last < count => std::iter::once(last)
-                .chain((0..count).filter(|index| *index != last))
-                .collect(),
-            _ => (0..count).collect(),
+    /// While a remembered backup endpoint is still inside its sticky window, it
+    /// is tried first so a brief reconnect does not stall on an unreachable
+    /// primary; after the window expires, dialing returns to canonical order
+    /// (primary first).
+    fn attempt_order(&mut self) -> Vec<usize> {
+        let count = self.endpoints.len();
+        if let Some((ref endpoint, since)) = self.sticky {
+            if since.elapsed() < self.config.backup_sticky_duration {
+                if let Some(pos) = self.endpoints.iter().position(|known| known == endpoint) {
+                    if pos != 0 {
+                        return std::iter::once(pos)
+                            .chain((0..count).filter(|index| *index != pos))
+                            .collect();
+                    }
+                }
+            }
+            self.sticky = None;
+        }
+        (0..count).collect()
+    }
+
+    /// Applies an authoritative endpoint list sent by the server in `register`.
+    fn apply_server_endpoints(&mut self, list: Vec<ControlEndpoint>) {
+        let deduped = dedup_endpoints(list);
+        if deduped.is_empty() {
+            return;
+        }
+        self.endpoints = deduped;
+    }
+
+    fn transport_params(&self) -> TransportParams {
+        TransportParams {
+            server_keys: Arc::clone(&self.config.server_keys),
+            identity: Arc::clone(&self.config.identity),
+            proxy: self.config.proxy.clone(),
         }
     }
 
@@ -790,20 +1121,30 @@ impl ControlClient {
     ) -> ControlEnd {
         let mut attempt: u32 = 0;
         let mut outbox = Outbox::default();
+        let mut staged: Option<StagedPrimary> = None;
         loop {
             if *paused.borrow_and_update() {
                 attempt = 0;
+                staged = None;
                 if !wait_paused(&mut paused, &mut outbox, &events, &mut commands).await {
                     return ControlEnd::Stopped;
                 }
                 continue;
             }
-            outbox.push(ControlEvent::State(ControlState::Connecting));
-            if !outbox.flush(&events) {
-                return ControlEnd::Stopped;
+            if staged.is_none() {
+                outbox.push(ControlEvent::State(ControlState::Connecting));
+                if !outbox.flush(&events) {
+                    return ControlEnd::Stopped;
+                }
             }
             match self
-                .connect_and_serve(&events, &mut outbox, &mut commands, &mut paused)
+                .connect_and_serve(
+                    &events,
+                    &mut outbox,
+                    &mut commands,
+                    &mut paused,
+                    staged.take(),
+                )
                 .await
             {
                 Ok(Attempt::Stopped) => {
@@ -816,6 +1157,10 @@ impl ControlClient {
                     if !wait_paused(&mut paused, &mut outbox, &events, &mut commands).await {
                         return ControlEnd::Stopped;
                     }
+                }
+                Ok(Attempt::SwitchToPrimary(next)) => {
+                    attempt = 0;
+                    staged = Some(next);
                 }
                 Ok(Attempt::Permanent(error)) => {
                     outbox.push(ControlEvent::State(ControlState::Failed(error.clone())));
@@ -950,139 +1295,78 @@ impl ControlClient {
         wait_backoff(delay, outbox, events, commands, paused).await
     }
 
-    /// Dials one endpoint and authenticates the server on it.
-    ///
-    /// The TCP connection and the TLS handshake are separate deadlines: a name
-    /// that resolves but does not answer must not hold the attempt longer than
-    /// one connect timeout, and the handshake deadline covers a peer that
-    /// completes the TCP connection but never speaks.
-    async fn connect_transport(
-        &self,
-        endpoint: &ControlEndpoint,
-    ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>), ConnectionError> {
-        // An IPv6 control endpoint is an address literal, which a socket
-        // address string has to write in brackets.
-        let host = endpoint.host();
-        let address = if host.parse::<std::net::Ipv6Addr>().is_ok() {
-            format!("[{host}]:{}", endpoint.port())
-        } else {
-            format!("{host}:{}", endpoint.port())
-        };
-        let stream = match &self.config.proxy {
-            Some(proxy) => {
-                let target = TargetAddr::new(host, endpoint.port())
-                    .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
-                proxy
-                    .connect(&target, CONNECT_TIMEOUT)
-                    .await
-                    .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?
-            }
-            None => tokio::time::timeout(CONNECT_TIMEOUT, crate::egress::connect_tcp(&address))
-                .await
-                .map_err(|_| {
-                    ConnectionError::Io(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "the control endpoint {endpoint} did not accept a connection within {} seconds",
-                            CONNECT_TIMEOUT.as_secs()
-                        ),
-                    ))
-                })?
-                .map_err(ConnectionError::Io)?,
-        };
-        stream.set_nodelay(true).ok();
-
-        // While a rotation is in flight more than one server key is accepted,
-        // and the handshake reports which one answered: a connection that landed
-        // on the announced next key pins it.
-        let now = server_key::unix_now();
-        let accepted: Vec<tls::NodeKey> = self
-            .config
-            .server_keys
-            .accepted(now)
-            .into_iter()
-            .map(|key| *key.as_bytes())
-            .collect();
-        let outcome = tls::ServerKeyOutcome::new();
-        let tls_config = tls::client_config_control_accepting(
-            &self.config.identity,
-            accepted,
-            Arc::clone(&outcome),
-        )?;
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
-        let tls = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            connector.connect(ControlConfig::server_name_for(endpoint), stream),
-        )
-        .await
-        .map_err(|_| ConnectionError::HandshakeTimeout)?
-        .map_err(|error| {
-            // A handshake that failed after the server presented a key this node
-            // does not accept is the rotation case, not a broken peer: the caller
-            // reports it as a changed server key.
-            if outcome.rejected() {
-                ConnectionError::ServerKeyChanged
-            } else {
-                ConnectionError::Io(io::Error::other(error.to_string()))
-            }
-        })?;
-        let matched = outcome.matched().map(NodeId::from_bytes);
-        Ok((tls, matched))
-    }
-
     async fn connect_and_serve(
         &mut self,
         events: &mpsc::Sender<ControlEvent>,
         outbox: &mut Outbox,
         commands: &mut mpsc::Receiver<Command>,
         paused: &mut watch::Receiver<bool>,
+        staged: Option<StagedPrimary>,
     ) -> Result<Attempt, ConnectionError> {
         if *paused.borrow_and_update() {
             return Ok(Attempt::Paused);
         }
-        // Connect to the first address that answers. Every address is dialed and
-        // authenticated on its own attempt: its name is resolved again here (a
-        // domain may point somewhere else than it did last time), and its
-        // certificate has to carry the pinned server key, so an address that
-        // answers with another key fails exactly like an unreachable one. The
-        // address that answered last time is tried first.
-        let endpoints = self.endpoints();
-        let mut first_error = None;
-        let mut saw_key_change = false;
-        let mut connected = None;
-        for index in self.attempt_order(endpoints.len()) {
-            let dialed = tokio::select! {
-                biased;
-                _ = wait_until_paused(paused) => return Ok(Attempt::Paused),
-                result = self.connect_transport(&endpoints[index]) => result,
-            };
-            match dialed {
-                Ok((tls, matched)) => {
-                    connected = Some((index, tls, matched));
-                    break;
-                }
-                Err(error) => {
-                    debug!(
-                        endpoint = %endpoints[index],
-                        %error,
-                        "control endpoint attempt failed"
-                    );
-                    saw_key_change |= matches!(error, ConnectionError::ServerKeyChanged);
-                    if first_error.is_none() {
-                        first_error = Some(error);
+        let (active_endpoint, tls, matched, primary_failed, switched_from) = match staged {
+            Some(staged) => (
+                staged.endpoint,
+                *staged.tls,
+                staged.matched,
+                false,
+                Some(staged.previous),
+            ),
+            None => {
+                // Connect to the first address that answers. Every address is dialed
+                // and authenticated on its own attempt: its name is resolved again
+                // here (a domain may point somewhere else than it did last time),
+                // and its certificate has to carry the pinned server key, so an
+                // address that answers with another key fails exactly like an
+                // unreachable one. A working backup stays preferred for its sticky
+                // window; after that dialing returns to canonical order.
+                let order = self.attempt_order();
+                let endpoints = self.endpoints();
+                let mut first_error = None;
+                let mut saw_key_change = false;
+                let mut primary_failed = false;
+                let mut connected = None;
+                for index in order {
+                    let dialed = tokio::select! {
+                        biased;
+                        _ = wait_until_paused(paused) => return Ok(Attempt::Paused),
+                        result = connect_transport(self.transport_params(), endpoints[index].clone()) => result,
+                    };
+                    match dialed {
+                        Ok((tls, matched)) => {
+                            connected = Some((endpoints[index].clone(), tls, matched));
+                            break;
+                        }
+                        Err(error) => {
+                            debug!(
+                                endpoint = %endpoints[index],
+                                %error,
+                                "control endpoint attempt failed"
+                            );
+                            if index == 0 {
+                                primary_failed = true;
+                            }
+                            saw_key_change |= matches!(error, ConnectionError::ServerKeyChanged);
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
                     }
                 }
+                let Some((endpoint, tls, matched)) = connected else {
+                    // Every address answered with a key this node does not trust: the
+                    // network rotated its server key and this node was left behind.
+                    if saw_key_change {
+                        return Err(ConnectionError::ServerKeyChanged);
+                    }
+                    return Err(first_error.expect("a token names at least one endpoint"));
+                };
+                (endpoint, tls, matched, primary_failed, None)
             }
-        }
-        let Some((index, tls, matched)) = connected else {
-            // Every address answered with a key this node does not trust: the
-            // network rotated its server key and this node was left behind.
-            if saw_key_change {
-                return Err(ConnectionError::ServerKeyChanged);
-            }
-            return Err(first_error.expect("a token names at least one endpoint"));
         };
-        debug!(endpoint = %endpoints[index], "control connection established");
+        debug!(endpoint = %active_endpoint, "control connection established");
         outbox.push(ControlEvent::KeyExchange(tls::kx_group_name(
             tls.get_ref().1.negotiated_key_exchange_group(),
         )));
@@ -1097,7 +1381,6 @@ impl ControlClient {
                 }
             }
         }
-        let last_good = Some(index);
 
         // A server that negotiated no control ALPN does not speak this
         // protocol, and nothing it would answer can be read.
@@ -1153,10 +1436,54 @@ impl ControlClient {
             }
         };
         self.registered_once = true;
-        // From now on the address that answered is the first one tried, so a
-        // reconnect does not spend time on the ones that did not answer.
-        self.last_good = last_good;
-        outbox.push(ControlEvent::Endpoint(endpoints[index].clone()));
+        if let Some(list) = result.control_endpoint_list() {
+            self.apply_server_endpoints(list);
+        }
+        let primary = self.endpoints[0].clone();
+        if active_endpoint == primary {
+            self.sticky = None;
+            if let Some(previous) = switched_from {
+                warn!(
+                    primary = %primary,
+                    previous = %previous,
+                    "primary control endpoint recovered; switched back to primary endpoint"
+                );
+            }
+        } else if !self.endpoints.contains(&active_endpoint) {
+            // The server removed the endpoint we just registered on; do not
+            // keep it sticky so reconnects and probes return to the new primary.
+            self.sticky = None;
+            if self.last_connected.as_ref() != Some(&active_endpoint) {
+                warn!(
+                    primary = %primary,
+                    backup = %active_endpoint,
+                    "connected through retired control endpoint; primary will be probed periodically"
+                );
+            }
+        } else {
+            // Preserve the original sticky timestamp across routine reconnects
+            // to the same backup so brief disconnects cannot extend the sticky
+            // window indefinitely; only start/refresh the window when we just
+            // observed the primary fail or moved onto a different backup.
+            if primary_failed || self.sticky.as_ref().map(|(ep, _)| ep) != Some(&active_endpoint) {
+                self.sticky = Some((active_endpoint.clone(), Instant::now()));
+            }
+            if primary_failed {
+                warn!(
+                    primary = %primary,
+                    backup = %active_endpoint,
+                    "primary control endpoint unreachable; connected through backup endpoint"
+                );
+            } else if self.last_connected.as_ref() != Some(&active_endpoint) {
+                warn!(
+                    primary = %primary,
+                    backup = %active_endpoint,
+                    "connected through backup control endpoint; primary will be probed periodically"
+                );
+            }
+        }
+        self.last_connected = Some(active_endpoint.clone());
+        outbox.push(ControlEvent::Endpoint(active_endpoint.clone()));
         outbox.push(ControlEvent::Identity(result.clone()));
         outbox.push(ControlEvent::State(ControlState::Registered {
             name: result.name.clone(),
@@ -1200,6 +1527,16 @@ impl ControlClient {
         ping.tick().await;
         let mut watchdog = tokio::time::interval(Duration::from_millis(250));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let need_primary_probe = active_endpoint != primary;
+        let probe_period = self
+            .config
+            .primary_probe_interval
+            .max(Duration::from_millis(10));
+        let mut primary_probe = tokio::time::interval(probe_period);
+        primary_probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        primary_probe.tick().await;
+        let mut probe_in_flight: Option<TransportFuture> = None;
+        let mut logging_out = false;
         let mut last_frame = Instant::now();
         let mut stop = false;
         // The view turns whole maps, deltas and parts back into one map. It is
@@ -1266,6 +1603,26 @@ impl ControlClient {
                                     outbox.push(ControlEvent::NetmapRejected(error));
                                     None
                                 }
+                                PushEvent::AccessRequestUpdate(update) => {
+                                    outbox.push(ControlEvent::AccessRequestUpdate(update));
+                                    Some(view.on_other_event())
+                                }
+                                PushEvent::PeerRelays(ev) => {
+                                    let _ = view.on_other_event();
+                                    outbox.push(ControlEvent::PeerRelays(ev));
+                                    if !outbox.flush(events) {
+                                        return Ok(Attempt::Stopped);
+                                    }
+                                    None
+                                }
+                                PushEvent::PeerRelayPunch(ev) => {
+                                    let _ = view.on_other_event();
+                                    outbox.push(ControlEvent::PeerRelayPunch(ev));
+                                    if !outbox.flush(events) {
+                                        return Ok(Attempt::Stopped);
+                                    }
+                                    None
+                                }
                                 PushEvent::Unknown { .. } => {
                                     let _ = view.on_other_event();
                                     None
@@ -1324,6 +1681,8 @@ impl ControlClient {
                     match command {
                         None | Some(Command::Shutdown) => return Ok(Attempt::Stopped),
                         Some(Command::Logout { reply }) => {
+                            logging_out = true;
+                            probe_in_flight = None;
                             let id = next_id;
                             next_id += 1;
                             match write_request(&mut write_half, id, Method::Logout, &empty_params()).await {
@@ -1420,6 +1779,56 @@ impl ControlClient {
                         if Instant::now() >= deadline {
                             fail_pending(&mut pending, &ConnectionError::RequestTimeout);
                             return Ok(self.transient(&ConnectionError::RequestTimeout));
+                        }
+                    }
+                }
+                _ = primary_probe.tick(), if need_primary_probe && !logging_out && probe_in_flight.is_none() => {
+                    probe_in_flight = Some(connect_transport(self.transport_params(), primary.clone()));
+                }
+                probed = async {
+                    probe_in_flight
+                        .as_mut()
+                        .expect("guarded by probe_in_flight.is_some()")
+                        .await
+                }, if probe_in_flight.is_some() => {
+                    probe_in_flight = None;
+                    if logging_out || pending.values().any(|entry| matches!(entry.reply, Reply::Logout(_))) {
+                        // A logout is in flight on this connection; discard the
+                        // probe stream and let logout finish cleanly.
+                        continue;
+                    }
+                    match probed {
+                        Ok((tls, matched))
+                            if tls.get_ref().1.alpn_protocol() == Some(naming::CONTROL_ALPN) =>
+                        {
+                            fail_pending(&mut pending, &ConnectionError::Closed);
+                            return Ok(Attempt::SwitchToPrimary(StagedPrimary {
+                                endpoint: primary,
+                                tls: Box::new(tls),
+                                matched,
+                                previous: active_endpoint,
+                            }));
+                        }
+                        Ok(_) => {
+                            debug!(
+                                primary = %primary,
+                                "primary control endpoint probe did not negotiate control ALPN; staying on backup"
+                            );
+                            if self.endpoints.contains(&active_endpoint) {
+                                self.sticky = Some((active_endpoint.clone(), Instant::now()));
+                            }
+                        }
+                        Err(error) => {
+                            debug!(
+                                primary = %primary,
+                                %error,
+                                "primary control endpoint probe failed; staying on backup"
+                            );
+                            // We just proved the primary is still unreachable, so
+                            // extend the sticky window on the active backup.
+                            if self.endpoints.contains(&active_endpoint) {
+                                self.sticky = Some((active_endpoint.clone(), Instant::now()));
+                            }
                         }
                     }
                 }
@@ -1851,6 +2260,91 @@ pub enum SavedLogout {
 
 fn removed_on_server(code: ErrorCode) -> bool {
     matches!(code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
+}
+
+type TransportResult =
+    Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>), ConnectionError>;
+type TransportFuture = Pin<Box<dyn Future<Output = TransportResult> + Send>>;
+
+// Keep the TCP and TLS state machines out of both select loops.
+fn connect_transport(params: TransportParams, endpoint: ControlEndpoint) -> TransportFuture {
+    Box::pin(connect_transport_with(params, endpoint))
+}
+
+/// Dials one control endpoint and authenticates the server on it.
+///
+/// The TCP connection and the TLS handshake are separate deadlines: a name that
+/// resolves but does not answer must not hold the attempt longer than one
+/// connect timeout, and the handshake deadline covers a peer that completes the
+/// TCP connection but never speaks.
+async fn connect_transport_with(
+    params: TransportParams,
+    endpoint: ControlEndpoint,
+) -> TransportResult {
+    // An IPv6 control endpoint is an address literal, which a socket address
+    // string has to write in brackets.
+    let host = endpoint.host();
+    let address = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{}", endpoint.port())
+    } else {
+        format!("{host}:{}", endpoint.port())
+    };
+    let stream = match &params.proxy {
+        Some(proxy) => {
+            let target = TargetAddr::new(host, endpoint.port())
+                .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
+            proxy
+                .connect(&target, CONNECT_TIMEOUT)
+                .await
+                .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?
+        }
+        None => tokio::time::timeout(CONNECT_TIMEOUT, crate::egress::connect_tcp(&address))
+            .await
+            .map_err(|_| {
+                ConnectionError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "the control endpoint {endpoint} did not accept a connection within {} seconds",
+                        CONNECT_TIMEOUT.as_secs()
+                    ),
+                ))
+            })?
+            .map_err(ConnectionError::Io)?,
+    };
+    stream.set_nodelay(true).ok();
+
+    // While a rotation is in flight more than one server key is accepted, and
+    // the handshake reports which one answered: a connection that landed on the
+    // announced next key pins it.
+    let now = server_key::unix_now();
+    let accepted: Vec<tls::NodeKey> = params
+        .server_keys
+        .accepted(now)
+        .into_iter()
+        .map(|key| *key.as_bytes())
+        .collect();
+    let outcome = tls::ServerKeyOutcome::new();
+    let tls_config =
+        tls::client_config_control_accepting(&params.identity, accepted, Arc::clone(&outcome))?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+    let tls = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        connector.connect(ControlConfig::server_name_for(&endpoint), stream),
+    )
+    .await
+    .map_err(|_| ConnectionError::HandshakeTimeout)?
+    .map_err(|error| {
+        // A handshake that failed after the server presented a key this node
+        // does not accept is the rotation case, not a broken peer: the caller
+        // reports it as a changed server key.
+        if outcome.rejected() {
+            ConnectionError::ServerKeyChanged
+        } else {
+            ConnectionError::Io(io::Error::other(error.to_string()))
+        }
+    })?;
+    let matched = outcome.matched().map(NodeId::from_bytes);
+    Ok((tls, matched))
 }
 
 /// Logs out using only the saved identity and state directory.
@@ -2419,6 +2913,9 @@ mod tests {
         /// Negotiate no control ALPN, as a server that does not speak this
         /// protocol would.
         no_alpn: bool,
+        /// Send a partial netmap_part followed by an access_request_update
+        /// push to verify the client resyncs and flushes the update immediately.
+        interrupt_netmap_part_with_access_update: bool,
         /// A notice the register result carries.
         register_notice: Option<String>,
         /// A control endpoint list the register result carries.
@@ -2528,7 +3025,35 @@ mod tests {
                 }
                 Method::WatchNetmap => {
                     respond(&mut write_half, Response::ok(request.id)).await?;
-                    if behaviour.push_netmap {
+                    if behaviour.interrupt_netmap_part_with_access_update {
+                        push_event(
+                            &mut write_half,
+                            PushEvent::Part(Box::new(latchet_proto::netmap::NetmapPart::new(
+                                2,
+                                0,
+                                2,
+                                b"{\"partial\":true}",
+                            ))),
+                        )
+                        .await?;
+                        push_event(
+                            &mut write_half,
+                            PushEvent::AccessRequestUpdate(Box::new(
+                                latchet_proto::control::AccessRequestUpdate {
+                                    id: "ar_01j9x7k2m4p8q3r6s5t1v0w2yz".to_owned(),
+                                    target: "db".to_owned(),
+                                    proto: latchet_proto::policy::Proto::Tcp,
+                                    port: 5432,
+                                    status: latchet_proto::control::AccessRequestStatus::Denied,
+                                    note: Some("Use db-ro".to_owned()),
+                                    created_at: 1000,
+                                    expires_at: 2000,
+                                    decided_at: Some(1050),
+                                },
+                            )),
+                        )
+                        .await?;
+                    } else if behaviour.push_netmap {
                         push_event(
                             &mut write_half,
                             PushEvent::Netmap(Box::new(sample_map(peer_key))),
@@ -2632,6 +3157,9 @@ mod tests {
             version: "0.1.0".to_owned(),
             proxy: None,
             lock_proof: None,
+            preferred_endpoint: None,
+            backup_sticky_duration: BACKUP_STICKY_DURATION,
+            primary_probe_interval: PRIMARY_PROBE_INTERVAL,
         }
     }
 
@@ -2765,7 +3293,10 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::AccessRequestUpdate(_)
+                | ControlEvent::PeerRelays(_)
+                | ControlEvent::PeerRelayPunch(_) => {}
             }
         }
         assert!(identity, "the register result must be reported");
@@ -2836,22 +3367,308 @@ mod tests {
     #[test]
     fn the_endpoint_order_starts_with_the_address_that_worked() {
         assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(5));
+        let ep1 = ControlEndpoint::parse("198.51.100.2:7300").expect("endpoint");
+        let ep2 = ControlEndpoint::parse("198.51.100.3:7300").expect("endpoint");
         let config = test_config("127.0.0.1:7300".parse().expect("address"))
-            .with_additional_endpoints(vec![
-                ControlEndpoint::parse("198.51.100.2:7300").expect("endpoint"),
-                ControlEndpoint::parse("198.51.100.3:7300").expect("endpoint"),
-            ]);
+            .with_additional_endpoints(vec![ep1.clone(), ep2.clone()])
+            .with_backup_sticky_duration(Duration::from_secs(60));
         let mut client = ControlClient::new(config);
         // Before anything worked the token's order is the order.
-        assert_eq!(client.attempt_order(3), vec![0, 1, 2]);
-        // The address that answered goes first, the rest follow the token.
-        client.last_good = Some(2);
-        assert_eq!(client.attempt_order(3), vec![2, 0, 1]);
-        client.last_good = Some(1);
-        assert_eq!(client.attempt_order(3), vec![1, 0, 2]);
-        // A remembered index outside a shorter list falls back to the order.
-        client.last_good = Some(9);
-        assert_eq!(client.attempt_order(3), vec![0, 1, 2]);
+        assert_eq!(client.attempt_order(), vec![0, 1, 2]);
+        // A remembered backup goes first while inside its sticky window.
+        client.sticky = Some((ep2.clone(), Instant::now()));
+        assert_eq!(client.attempt_order(), vec![2, 0, 1]);
+        client.sticky = Some((ep1.clone(), Instant::now()));
+        assert_eq!(client.attempt_order(), vec![1, 0, 2]);
+        // An unknown endpoint falls back to canonical order and clears sticky.
+        client.sticky = Some((
+            ControlEndpoint::parse("198.51.100.99:7300").expect("endpoint"),
+            Instant::now(),
+        ));
+        assert_eq!(client.attempt_order(), vec![0, 1, 2]);
+        assert!(client.sticky.is_none());
+        // An expired sticky entry returns to canonical order (primary first).
+        client.config.backup_sticky_duration = Duration::ZERO;
+        client.sticky = Some((ep1, Instant::now()));
+        assert_eq!(client.attempt_order(), vec![0, 1, 2]);
+        assert!(client.sticky.is_none());
+    }
+
+    #[tokio::test]
+    async fn client_switches_back_to_primary_when_periodic_probe_succeeds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let backup_behaviour = Arc::new(Behaviour::default());
+        let backup = spawn_server(Arc::clone(&backup_behaviour)).await;
+
+        let primary_up = Arc::new(AtomicBool::new(false));
+        let primary_behaviour = Arc::new(Behaviour::default());
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let primary = primary_listener.local_addr().expect("addr");
+        {
+            let primary_up = Arc::clone(&primary_up);
+            let primary_behaviour = Arc::clone(&primary_behaviour);
+            tokio::spawn(async move {
+                let server = Identity::from_seed(&SERVER_SEED).expect("server identity");
+                let acceptor = TlsAcceptor::from(Arc::new(
+                    tls::server_config_control(&server, Arc::new(AcceptAny)).expect("server tls"),
+                ));
+                while let Ok((stream, _)) = primary_listener.accept().await {
+                    if !primary_up.load(Ordering::Acquire) {
+                        // Drop immediately to simulate TCP reset / unreachable primary.
+                        drop(stream);
+                        continue;
+                    }
+                    let acceptor = acceptor.clone();
+                    let behaviour = Arc::clone(&primary_behaviour);
+                    tokio::spawn(async move {
+                        let _ = serve_test_connection(acceptor, stream, behaviour).await;
+                    });
+                }
+            });
+        }
+
+        let primary_ep =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", primary.port())).expect("primary");
+        let backup_ep =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", backup.port())).expect("backup");
+        let mut config = test_config(primary);
+        config.endpoint = primary_ep.clone();
+        config.additional_endpoints = vec![backup_ep.clone()];
+        config.primary_probe_interval = Duration::from_millis(100);
+        config.backup_sticky_duration = Duration::from_secs(60);
+
+        let (events, mut received) = mpsc::channel(16);
+        let (handle, task) = ControlClient::new(config).start(events);
+        let task = tokio::spawn(task);
+
+        // First registration must fail over to backup while primary drops connections.
+        let mut first_ep = None;
+        for _ in 0..8 {
+            if let ControlEvent::Endpoint(ep) = next_event(&mut received).await {
+                first_ep = Some(ep);
+                break;
+            }
+        }
+        assert_eq!(
+            first_ep,
+            Some(backup_ep),
+            "client must fail over to backup when primary resets connections"
+        );
+
+        // Let at least one probe fail while primary is still down: the backup
+        // session must stay healthy (no disconnect/reconnect churn).
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            primary_behaviour.received.lock().expect("mutex").is_empty(),
+            "primary has not answered yet"
+        );
+
+        // Now bring primary back online; periodic probe should switch back.
+        primary_up.store(true, Ordering::Release);
+        let mut switched_ep = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), received.recv()).await {
+                Ok(Some(ControlEvent::Endpoint(ep))) if ep == primary_ep => {
+                    switched_ep = Some(ep);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        assert_eq!(
+            switched_ep,
+            Some(primary_ep),
+            "client must switch back to primary once periodic probe succeeds"
+        );
+        assert!(
+            primary_behaviour
+                .received
+                .lock()
+                .expect("mutex")
+                .contains(&Method::Register),
+            "primary must receive registration after switchback"
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn server_control_endpoints_update_running_client_for_later_failover() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let backup_behaviour = Arc::new(Behaviour::default());
+        let backup = spawn_server(Arc::clone(&backup_behaviour)).await;
+        let backup_ep =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", backup.port())).expect("backup");
+
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let primary = primary_listener.local_addr().expect("addr");
+        let primary_ep =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", primary.port())).expect("primary");
+        let primary_alive = Arc::new(AtomicBool::new(true));
+        let primary_behaviour = Arc::new(Behaviour {
+            // Advertise [primary, backup] on register, then drop the connection
+            // so the running client must reconnect and fail over to backup
+            // without restarting.
+            register_endpoints: Some(vec![primary_ep.to_string(), backup_ep.to_string()]),
+            close_after_register: true,
+            ..Behaviour::default()
+        });
+        {
+            let primary_alive = Arc::clone(&primary_alive);
+            let primary_behaviour = Arc::clone(&primary_behaviour);
+            tokio::spawn(async move {
+                let server = Identity::from_seed(&SERVER_SEED).expect("server identity");
+                let acceptor = TlsAcceptor::from(Arc::new(
+                    tls::server_config_control(&server, Arc::new(AcceptAny)).expect("server tls"),
+                ));
+                while let Ok((stream, _)) = primary_listener.accept().await {
+                    if !primary_alive.swap(false, Ordering::AcqRel) {
+                        drop(stream);
+                        continue;
+                    }
+                    let acceptor = acceptor.clone();
+                    let behaviour = Arc::clone(&primary_behaviour);
+                    tokio::spawn(async move {
+                        let _ = serve_test_connection(acceptor, stream, behaviour).await;
+                    });
+                }
+            });
+        }
+
+        // Start with ONLY the primary endpoint (no backups in token/state).
+        let mut config = test_config(primary);
+        config.endpoint = primary_ep.clone();
+        config.additional_endpoints = Vec::new();
+        let (events, mut received) = mpsc::channel(16);
+        let (handle, task) = ControlClient::new(config).start(events);
+        let task = tokio::spawn(task);
+
+        let mut saw_primary = false;
+        let mut saw_backup = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), received.recv()).await {
+                Ok(Some(ControlEvent::Endpoint(ep))) => {
+                    if ep == primary_ep {
+                        saw_primary = true;
+                    } else if ep == backup_ep {
+                        saw_backup = true;
+                        break;
+                    }
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        assert!(saw_primary, "initial registration must land on primary");
+        assert!(
+            saw_backup,
+            "running client must learn backup from register control_endpoints and fail over without restart"
+        );
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn backup_reconnect_does_not_reset_sticky_ttl_and_returns_to_primary_on_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Backup closes every session right after register so the client
+        // reconnects repeatedly while sticky. Primary stays offline initially,
+        // then comes back online before the sticky TTL expires; if reconnects
+        // reset the sticky timestamp, the client would never retry primary.
+        let backup_behaviour = Arc::new(Behaviour {
+            close_after_register: true,
+            ..Behaviour::default()
+        });
+        let backup = spawn_server(Arc::clone(&backup_behaviour)).await;
+        let backup_ep =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", backup.port())).expect("backup");
+
+        let primary_up = Arc::new(AtomicBool::new(false));
+        let primary_behaviour = Arc::new(Behaviour::default());
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let primary = primary_listener.local_addr().expect("addr");
+        let primary_ep =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", primary.port())).expect("primary");
+        {
+            let primary_up = Arc::clone(&primary_up);
+            let primary_behaviour = Arc::clone(&primary_behaviour);
+            tokio::spawn(async move {
+                let server = Identity::from_seed(&SERVER_SEED).expect("server identity");
+                let acceptor = TlsAcceptor::from(Arc::new(
+                    tls::server_config_control(&server, Arc::new(AcceptAny)).expect("server tls"),
+                ));
+                while let Ok((stream, _)) = primary_listener.accept().await {
+                    if !primary_up.load(Ordering::Acquire) {
+                        drop(stream);
+                        continue;
+                    }
+                    let acceptor = acceptor.clone();
+                    let behaviour = Arc::clone(&primary_behaviour);
+                    tokio::spawn(async move {
+                        let _ = serve_test_connection(acceptor, stream, behaviour).await;
+                    });
+                }
+            });
+        }
+
+        let mut config = test_config(primary);
+        config.endpoint = primary_ep.clone();
+        config.additional_endpoints = vec![backup_ep.clone()];
+        // Disable background probing via a long interval so only sticky TTL
+        // expiration can return the client to primary on reconnect.
+        config.primary_probe_interval = Duration::from_secs(3600);
+        config.backup_sticky_duration = Duration::from_millis(600);
+
+        let (events, mut received) = mpsc::channel(32);
+        let (handle, task) = ControlClient::new(config).start(events);
+        let task = tokio::spawn(task);
+
+        // Wait for initial failover to backup.
+        let mut saw_backup = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ControlEvent::Endpoint(ep))) =
+                tokio::time::timeout(Duration::from_millis(500), received.recv()).await
+            {
+                if ep == backup_ep {
+                    saw_backup = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_backup, "initial registration must fail over to backup");
+
+        // Primary recovers; once the 600ms sticky window expires, a reconnect
+        // must try primary first and land on primary even though backup keeps
+        // accepting and dropping connections.
+        primary_up.store(true, Ordering::Release);
+        let mut returned_to_primary = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ControlEvent::Endpoint(ep))) =
+                tokio::time::timeout(Duration::from_millis(500), received.recv()).await
+            {
+                if ep == primary_ep {
+                    returned_to_primary = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            returned_to_primary,
+            "sticky window must expire across backup reconnects and retry primary"
+        );
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
 
     #[tokio::test]
@@ -2952,7 +3769,10 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::AccessRequestUpdate(_)
+                | ControlEvent::PeerRelays(_)
+                | ControlEvent::PeerRelayPunch(_) => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }
@@ -3006,7 +3826,10 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::AccessRequestUpdate(_)
+                | ControlEvent::PeerRelays(_)
+                | ControlEvent::PeerRelayPunch(_) => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }
@@ -3378,6 +4201,58 @@ mod tests {
                 break;
             }
         }
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn access_request_update_interrupting_netmap_part_triggers_resync_and_flushes() {
+        let behaviour = Arc::new(Behaviour {
+            interrupt_netmap_part_with_access_update: true,
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(16);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        let update = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let ControlEvent::AccessRequestUpdate(update) = next_event(&mut received).await {
+                    return update;
+                }
+            }
+        })
+        .await
+        .expect("access_request_update should flush immediately");
+        assert_eq!(update.id, "ar_01j9x7k2m4p8q3r6s5t1v0w2yz");
+        assert_eq!(
+            update.status,
+            latchet_proto::control::AccessRequestStatus::Denied
+        );
+
+        // Wait briefly for the server task to record the resync request triggered by
+        // the interrupted netmap_part sequence.
+        let saw_resync = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if behaviour
+                    .received
+                    .lock()
+                    .expect("record mutex")
+                    .contains(&Method::NetmapResync)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_resync,
+            "interrupting a netmap_part sequence with access_request_update must trigger netmap_resync"
+        );
 
         handle.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;

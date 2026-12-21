@@ -11,7 +11,8 @@ defines optional packet-mode symbols.
 
 **Handles.** A node, listener, stream, service, UDP listener, and UDP
 association are each a 64-bit handle. Zero is never valid, and freed handles
-are never reused. Release each handle with its matching `_free` function.
+are never reused. Release each handle with its matching `_close` (reporting
+internal failures through `out_error`) or `_free` function.
 
 **Options.** Zero `latchet_options`, set `size` to `sizeof(latchet_options)`,
 and fill in the needed fields. Trailing bytes beyond what the loaded library
@@ -43,8 +44,8 @@ except the static strings from `latchet_version()` and `latchet_commit()`.
 
 `latchet_shutdown()` initiates shutdown and waits up to the supplied timeout
 (`LATCHET_TIMEOUT` if still draining; repeat calls join the same shutdown).
-`latchet_node_free()` waits up to 10 seconds for shutdown and releases the
-handle.
+`latchet_node_close()` (and `latchet_node_free()`) waits up to 10 seconds for
+shutdown and releases the handle.
 
 ## Packet mode
 
@@ -55,21 +56,26 @@ manage their own virtual network interface. A node allows one attached packet
 interface at a time, and the callback must not call `latchet_packet_detach()`.
 
 `latchet_packet_config_json()` returns what the host configures on its
-interface: `address` (the interface's own address, prefix length `prefix_len`
-32), `mtu`, `dns` and `dns_port`, `suffix`, `mapping` and `flow_identities`
-(reserved ranges inside the block), and `routes`. No address comes from the
-network. The library picks one local /16 block from a short list of candidates
-that does not collide with an address already on the device (a cellular address
-in `100.64.0.0/10` moves it off the first candidate), keeps it for the node in
-the state directory, and answers every peer name with an address from that
-block. `routes` is that one /16 followed by the network's routed targets; a
-peer adds no route, and a catch-all target is never listed. A connection to an
-address inside the block that the resolver did not hand out is refused. Call
-the function again after the network map changes, because the routed targets
-come from the map. While an interface is attached, the block is the one the
-attached interface runs on: the call does not choose again, even after the
-device switches networks. To move to another block, detach and attach again,
-then configure the interface from a fresh call.
+interface:
+
+- `address`: the interface's own address, with prefix length `prefix_len` 32.
+- `mtu`, `dns` and `dns_port`, and `suffix`.
+- `mapping` and `flow_identities`: reserved ranges inside the address block.
+- `routes`: the one local /16 block followed by the network's routed targets.
+  A peer adds no route, and a catch-all target is never listed.
+
+No address comes from the network. The library picks one local /16 block from a
+short list of candidates and skips any that collides with an address already on
+the device. A cellular address in `100.64.0.0/10`, for example, moves it off the
+first candidate. It keeps the block for the node in the state directory and
+answers every peer name with an address from that block. A connection to an
+address inside the block that the resolver did not hand out is refused.
+
+Call the function again after the network's routes change, because the routed
+targets come from the network's current state. While an interface is attached,
+the call does not choose a block again, even after the device switches networks.
+To move to another block, detach and attach again, then configure the interface
+from a fresh call.
 
 Each peer name keeps its address across restarts when the node has a state
 directory: the library keeps a random seed in `node-config.json` and the
@@ -85,23 +91,29 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_string_free`
 - `latchet_up`
 - `latchet_shutdown`
+- `latchet_node_close`
 - `latchet_node_free`
 - `latchet_listen`
+- `latchet_listener_close`
 - `latchet_listener_free`
 - `latchet_accept`
 - `latchet_dial`
 - `latchet_dial_via`
 - `latchet_stream_wait_closed`
+- `latchet_stream_close`
 - `latchet_stream_free`
 - `latchet_expose`
 - `latchet_forward`
 - `latchet_proxy`
+- `latchet_service_close`
 - `latchet_service_free`
 - `latchet_bind_udp`
+- `latchet_udp_listener_close`
 - `latchet_udp_listener_free`
 - `latchet_udp_recv_from`
 - `latchet_udp_send_to`
 - `latchet_dial_udp`
+- `latchet_udp_socket_close`
 - `latchet_udp_socket_free`
 - `latchet_udp_send`
 - `latchet_udp_recv`

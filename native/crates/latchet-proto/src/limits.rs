@@ -211,6 +211,37 @@ pub const MAX_UDP_DATAGRAM: usize = 2048;
 /// which are QUIC packets or path control messages.
 pub const MAX_RELAY_PAYLOAD: usize = 1350;
 
+/// Largest payload carried inside one peer-relay message (direct or chained), in bytes.
+///
+/// Leaves room for double encapsulation through a platform relay and multihop
+/// transit while staying above QUIC v1's 1200-byte minimum datagram size.
+pub const MAX_PEER_RELAY_PAYLOAD: usize = 1280;
+
+/// Largest number of direct peers reported in one `report_paths` request.
+pub const MAX_DIRECT_PATH_PEERS: usize = 256;
+
+/// Maximum proactive peer-relay candidates selected by the control plane per client.
+pub const MAX_PEER_RELAYS_PROACTIVE: usize = 4;
+
+/// Maximum total peer-relay candidates in one `peer_relays` push event
+/// (up to 4 proactive plus up to 4 on-demand wake entries).
+pub const MAX_PEER_RELAYS_EVENT: usize = 8;
+
+/// Maximum validated unicast UDP endpoints per peer-relay candidate or punch event.
+pub const MAX_PEER_RELAY_UDP_ADDRS: usize = 4;
+
+/// Maximum peer keys listed in one `peer_relays.relays[].peers` hint.
+pub const MAX_PEER_RELAY_SCOPED_PEERS: usize = 256;
+
+/// Default peer-relay ticket lifetime in seconds (30 minutes).
+pub const DEFAULT_PEER_RELAY_TICKET_TTL_SECS: u64 = 1800;
+
+/// Minimum server-configurable peer-relay ticket lifetime in seconds.
+pub const MIN_PEER_RELAY_TICKET_TTL_SECS: u64 = 60;
+
+/// Maximum server-configurable peer-relay ticket lifetime in seconds.
+pub const MAX_PEER_RELAY_TICKET_TTL_SECS: u64 = 3600;
+
 /// Largest relay datagram (payload plus the per-message header), in bytes.
 pub const MAX_RELAY_DATAGRAM: usize = 1400;
 
@@ -422,3 +453,39 @@ pub const MAX_CROSS_ORG_AUTHORIZATION_BYTES: usize = 16 << 10;
 /// Sized so the entry bound below always fits with margin: 4096 entries of 16
 /// and 32 bytes plus headers stay far under this ceiling.
 pub const MAX_CROSS_ORG_REVOCATION_BYTES: usize = 512 << 10;
+
+/// Largest accepted access request target string, in bytes.
+pub const MAX_ACCESS_REQUEST_TARGET_LEN: usize = MAX_HOSTNAME_LEN;
+
+/// Largest accepted access request reason, in UTF-8 bytes.
+pub const MAX_ACCESS_REQUEST_REASON_LEN: usize = 512;
+
+/// Largest accepted access request identifier, in ASCII bytes.
+pub const MAX_ACCESS_REQUEST_ID_LEN: usize = 64;
+
+/// Largest accepted administrator note on an access request, in UTF-8 bytes.
+pub const MAX_ACCESS_REQUEST_NOTE_LEN: usize = 256;
+
+/// Largest number of access requests returned by one `list_access_requests` call.
+pub const MAX_ACCESS_REQUESTS_LIST: usize = 32;
+
+/// Largest number of active `pending` access requests one node may hold at once.
+pub const MAX_PENDING_ACCESS_REQUESTS_PER_NODE: usize = 16;
+
+/// Largest number of active `pending` access requests one network may hold at once.
+pub const MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK: usize = 256;
+
+/// Largest total number of access request records stored per network.
+pub const MAX_STORED_ACCESS_REQUESTS_PER_NETWORK: usize = 1000;
+
+/// Default lifetime of an undecided `pending` access request, in seconds (7 days).
+pub const ACCESS_REQUEST_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Maximum `request_access` calls accepted per node in any 10-minute window.
+pub const ACCESS_REQUEST_LIMIT_PER_10_MIN: u32 = 5;
+
+/// Maximum `request_access` calls accepted per node in any 24-hour window.
+pub const ACCESS_REQUEST_LIMIT_PER_DAY: u32 = 20;
+
+/// Largest number of `access_request_update` events cached locally on a node.
+pub const MAX_CACHED_ACCESS_REQUEST_UPDATES: usize = 32;

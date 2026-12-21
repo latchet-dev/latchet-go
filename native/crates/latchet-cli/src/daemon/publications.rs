@@ -205,7 +205,13 @@ impl Forwarded {
             declarative: None,
             _tcp: None,
             _unix: None,
-            udp: Some(tokio::spawn(run_udp_forward(socket, node, peer, view.port))),
+            udp: Some(tokio::spawn(run_udp_forward(
+                socket,
+                node,
+                peer,
+                view.port,
+                view.node.clone().into(),
+            ))),
         }
     }
 
@@ -273,11 +279,18 @@ pub struct Publications {
     exposed: Vec<Exposed>,
     udp: Vec<UdpExposed>,
     forwarded: Vec<Forwarded>,
+    /// An egress pod must listen on every configured port before it gets traffic.
+    pub(super) required_forwards: usize,
     proxy: Option<ProxyUrl>,
     saved: SavedPublications,
 }
 
 impl Publications {
+    pub(super) fn forwards_ready(&self) -> bool {
+        let declared = self.forwarded.iter().filter(|f| f.declarative.is_some());
+        self.required_forwards == 0 || declared.count() == self.required_forwards
+    }
+
     /// What the commands added and the next start restores.
     pub fn saved(&self) -> &SavedPublications {
         &self.saved
@@ -286,6 +299,38 @@ impl Publications {
     /// The saved set, for the daemon to change and write back.
     pub fn saved_mut(&mut self) -> &mut SavedPublications {
         &mut self.saved
+    }
+
+    /// Returns the existing local target and whether it is declarative when
+    /// this node already publishes `(proto, overlay_port)`.
+    pub fn existing_expose(&self, proto: Proto, overlay_port: u16) -> Option<(String, bool)> {
+        match proto {
+            Proto::Tcp => self
+                .exposed
+                .iter()
+                .find(|entry| entry.overlay_port == overlay_port)
+                .map(|entry| (entry.local.to_string(), entry.declarative.is_some())),
+            Proto::Udp => self
+                .udp
+                .iter()
+                .find(|entry| entry.overlay_port == overlay_port)
+                .map(|entry| (entry.local.to_string(), entry.declarative.is_some())),
+        }
+    }
+
+    /// Returns a human description of the existing target and whether it is
+    /// declarative when this node already forwards `local`.
+    pub fn existing_forward(&self, local: &str, udp: bool, unix: bool) -> Option<(String, bool)> {
+        self.forwarded
+            .iter()
+            .find(|entry| entry.local == local && entry.udp.is_some() == udp && entry.unix == unix)
+            .map(|entry| {
+                let target = match (&entry.via, &entry.target) {
+                    (Some(via), Some(host)) => format!("{via} -> {host}:{}", entry.port),
+                    _ => format!("{}:{}", entry.node, entry.port),
+                };
+                (target, entry.declarative.is_some())
+            })
     }
 
     /// Checks that a command can stop publishing this port: it exists and is
@@ -710,7 +755,13 @@ fn proxy_view(proxy: &ProxyUrl) -> ProxyView {
 
 /// Each local source gets its own overlay association so replies have a socket
 /// address to return to, and dialing one association cannot block other sources.
-async fn run_udp_forward(socket: UdpSocket, node: Node, peer: NodeId, port: u16) {
+async fn run_udp_forward(
+    socket: UdpSocket,
+    node: Node,
+    peer: NodeId,
+    port: u16,
+    target: latchet_core::node::Target,
+) {
     use latchet_core::node::UdpDropReason;
 
     let socket = Arc::new(socket);
@@ -745,9 +796,10 @@ async fn run_udp_forward(socket: UdpSocket, node: Node, peer: NodeId, port: u16)
                     let (sender, receiver) = mpsc::channel(UDP_QUEUE);
                     let socket = socket.clone();
                     let node = node.clone();
+                    let target = target.clone();
                     tasks.spawn(async move {
                         if let Err(error) = run_udp_forward_association(
-                            socket, node, peer, port, source, receiver,
+                            socket, node, target, port, source, receiver,
                         ).await {
                             debug!(%error, "a UDP forward association closed");
                         }
@@ -766,12 +818,12 @@ async fn run_udp_forward(socket: UdpSocket, node: Node, peer: NodeId, port: u16)
 async fn run_udp_forward_association(
     socket: Arc<UdpSocket>,
     node: Node,
-    peer: NodeId,
+    target: latchet_core::node::Target,
     port: u16,
     source: SocketAddr,
     mut outgoing: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), ErrorObject> {
-    let association = tokio::time::timeout(UDP_IDLE, node.dial_udp(peer, port))
+    let association = tokio::time::timeout(UDP_IDLE, node.dial_udp_target(&target, port))
         .await
         .map_err(|_| ErrorObject::from_code(ErrorCode::Timeout))??;
     loop {
@@ -783,7 +835,7 @@ async fn run_udp_forward_association(
             payload = association.recv() => match payload {
                 Some(payload) => {
                     if let Err(error) = socket.send_to(&payload, source).await {
-                        node.record_udp_drop(latchet_core::node::UdpDropReason::ReceiveDropped, Some(peer), Some(port));
+                        node.record_udp_drop(latchet_core::node::UdpDropReason::ReceiveDropped, Some(association.peer()), Some(port));
                         debug!(%error, "a UDP forward reply could not be sent");
                     }
                 }

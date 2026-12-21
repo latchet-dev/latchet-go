@@ -16,6 +16,7 @@ pub mod resolver;
 // WinINet settings notification in `system_proxy`.
 #[allow(unsafe_code)]
 pub mod malloc;
+pub mod node_kind;
 pub mod nrpt;
 pub mod signal;
 pub mod socket;
@@ -25,3 +26,4 @@ pub mod system_proxy;
 pub mod tool;
 pub mod tun;
 pub mod tun_bridge;
+pub mod uninstall;

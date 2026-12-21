@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod netmap;
+pub mod peer_relay;
 pub mod session;
 
 #[cfg(test)]
@@ -21,6 +22,7 @@ mod tests;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,8 +30,10 @@ use latchet_core::tls::{
     peer_key_from_certificates, server_config_control, Identity, NodeKey, PeerFilter,
 };
 use latchet_proto::control::{
-    MintChildKeyParams, MintChildKeyResult, RegisterParams, RegisterResult, ReportEventsParams,
-    SetEndpointsParams, SetServicesParams,
+    AccessRequestUpdate, ListAccessRequestsResult, MintChildKeyParams, MintChildKeyResult,
+    PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult, ReportEventsParams,
+    ReportPathsParams, RequestAccessParams, RequestAccessResult, SetEndpointsParams,
+    SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
@@ -84,6 +88,12 @@ pub mod limits {
     pub const PING_REFILL: Duration = Duration::from_millis(500);
     /// Minimum spacing between two `netmap_resync` requests on one connection.
     pub const NETMAP_RESYNC_INTERVAL: Duration = Duration::from_secs(1);
+    /// Minimum spacing between two `list_access_requests` calls on one connection.
+    pub const LIST_ACCESS_REQUESTS_INTERVAL: Duration = Duration::from_secs(1);
+    /// Minimum spacing between two `set_peer_relay` requests on one connection.
+    pub const SET_PEER_RELAY_INTERVAL: Duration = Duration::from_secs(1);
+    /// Minimum spacing between two `report_paths` requests on one connection.
+    pub const REPORT_PATHS_INTERVAL: Duration = Duration::from_secs(5);
 }
 
 /// How one pushed map reaches the connection.
@@ -188,6 +198,44 @@ pub trait Handler: Send + Sync + 'static {
         async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
     }
 
+    /// Advertises peer-relay capability and local hosting consent (`set_peer_relay`).
+    fn set_peer_relay(
+        &self,
+        _key: NodeKey,
+        _params: SetPeerRelayParams,
+        _peer: SocketAddr,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Reports verified direct peer paths and platform UDP relay reachability (`report_paths`).
+    fn report_paths(
+        &self,
+        _key: NodeKey,
+        _params: ReportPathsParams,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Requests NAT hole punching on a peer relay and/or wakes a visible peer (`peer_relay_wake`).
+    fn peer_relay_wake(
+        &self,
+        _key: NodeKey,
+        _params: PeerRelayWakeParams,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Subscribes this registered connection to per-node `peer_relays` and
+    /// `peer_relay_punch` push events.
+    fn subscribe_peer_relay(
+        &self,
+        _network: &NetworkId,
+        _key: NodeKey,
+    ) -> Option<tokio::sync::mpsc::Receiver<PushEvent>> {
+        None
+    }
+
     /// Marks the node as logged out. Ephemeral nodes are removed immediately.
     fn logout(&self, key: NodeKey) -> impl Future<Output = Result<(), ErrorObject>> + Send;
 
@@ -197,6 +245,38 @@ pub trait Handler: Send + Sync + 'static {
         key: NodeKey,
         params: MintChildKeyParams,
     ) -> impl Future<Output = Result<MintChildKeyResult, ErrorObject>> + Send;
+
+    /// Submits a node-side access request for administrator review.
+    ///
+    /// Never modifies policy or grants access. The default returns
+    /// `unknown_method`, matching servers that do not support access requests.
+    fn request_access(
+        &self,
+        _key: NodeKey,
+        _params: RequestAccessParams,
+    ) -> impl Future<Output = Result<RequestAccessResult, ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Returns this node's own access requests and their current status.
+    fn list_access_requests(
+        &self,
+        _key: NodeKey,
+    ) -> impl Future<Output = Result<ListAccessRequestsResult, ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Subscribes to decision notifications for this node's access requests.
+    ///
+    /// Events are sent only after `watch_netmap` has been answered and never
+    /// interleaved inside a `netmap_part` sequence.
+    fn subscribe_access_requests(
+        &self,
+        _network: &NetworkId,
+        _key: NodeKey,
+    ) -> Option<tokio::sync::mpsc::Receiver<AccessRequestUpdate>> {
+        None
+    }
 
     /// Notes that a registered node answered as alive.
     ///
@@ -427,13 +507,23 @@ impl PeerFilter for AcceptAnyKey {
     }
 }
 
+/// One active registered control session tracked per node key.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveSession {
+    pub(crate) id: u64,
+    pub(crate) peer_ip: IpAddr,
+    pub(crate) hostname: String,
+    pub(crate) last_activity: Instant,
+}
+
 /// The control channel listener.
 pub struct ControlServer<H: Handler> {
     identity: Box<dyn Fn() -> Arc<Identity> + Send + Sync>,
     handler: Arc<H>,
     config: Config,
     unregistered: Arc<Semaphore>,
-    connections: Arc<std::sync::Mutex<HashMap<NodeKey, u32>>>,
+    connections: Arc<std::sync::Mutex<HashMap<NodeKey, Vec<ActiveSession>>>>,
+    next_session_id: AtomicU64,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     node_reconnects: Arc<std::sync::Mutex<HashMap<NodeKey, (u32, Instant)>>>,
     /// Registers per source address the handler answered "not current" for.
@@ -454,6 +544,7 @@ impl<H: Handler> ControlServer<H> {
             config,
             unregistered,
             connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_session_id: AtomicU64::new(0),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             node_reconnects: Arc::new(std::sync::Mutex::new(HashMap::new())),
             current_misses: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -607,7 +698,8 @@ impl<H: Handler> ControlServer<H> {
         }
         debug!(node = %session::short_key(&key), %peer, "control connection accepted");
 
-        let mut session = session::Session::new(key, peer, tls);
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut session = session::Session::new(session_id, key, peer, tls);
         session.stages.accepted = accepted;
         session.stages.handshake = Some(accepted.elapsed());
         let result = self.run_session(&mut session, &mut pending).await;
@@ -616,18 +708,21 @@ impl<H: Handler> ControlServer<H> {
                 .stages
                 .log(&key, "control stages before a first map");
         }
-        // Send close_notify so a well behaved peer sees a clean shutdown.
-        let _ = session.tls.shutdown().await;
-        self.handler.disconnected(key, session.counted).await;
+        // Remove this session from the active table before TLS shutdown and the
+        // async disconnect callback so an immediate single-node reconnect does
+        // not race the old entry and trigger a false duplicate-key notice.
         {
             let mut map = self.connections.lock().unwrap();
-            if let Some(count) = map.get_mut(&key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
+            if let Some(sessions) = map.get_mut(&key) {
+                sessions.retain(|active| active.id != session.session_id);
+                if sessions.is_empty() {
                     map.remove(&key);
                 }
             }
         }
+        // Send close_notify so a well behaved peer sees a clean shutdown.
+        let _ = session.tls.shutdown().await;
+        self.handler.disconnected(key, session.counted).await;
         result
     }
 }

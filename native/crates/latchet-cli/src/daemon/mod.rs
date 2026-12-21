@@ -30,10 +30,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ring::digest::{digest, SHA256};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use latchet_core::node::{Node, NodeConfig, NodeEvent, Target};
+use latchet_core::node::{ConnectionState, Node, NodeConfig, NodeEvent, Target};
 use latchet_core::services::{ExposeOptions, LocalTarget};
 use latchet_core::state::StateLocation;
 use latchet_proto::discovery::JoinCredential;
@@ -49,11 +49,11 @@ use crate::daemon::protocol::{check_port_list, Method};
 use crate::daemon::publications::{Exposed, Forwarded, Publications, StagedExpose, UdpExposed};
 use crate::daemon::server::{decode, Handler, HandlerFuture};
 use crate::daemon::view::{
-    doctor_snapshot, peer_views, route_views, services_view, status_view, ControlView,
-    DialCheckView, EventView, EventsView, ExposeView, ForwardView, LocalDnsView, LocalProxyView,
-    PingView, StatusView,
+    doctor_snapshot, peer_views, route_views, services_view, status_view, AccessRequestItemView,
+    AccessRequestSubmitView, AccessRequestsView, ControlView, DialCheckView, EventView, EventsView,
+    ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
 };
-use crate::k8s_secret::{K8sSecretStore, StateDigest};
+use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
 use crate::sys::{socket, tun_bridge};
 
 /// Most connection events the daemon keeps for `latchet events`.
@@ -82,6 +82,8 @@ pub struct UpOptions {
     pub join_file: Option<PathBuf>,
     /// Requested node name.
     pub name: Option<String>,
+    /// Optional informational hostname reported during registration.
+    pub hostname: Option<String>,
     /// Create the TUN device and answer traffic to the network's local addresses from local applications.
     pub tun: bool,
     /// Answer DNS queries on its address in the local address block for the network suffix.
@@ -110,6 +112,8 @@ pub struct UpOptions {
     pub gateway: bool,
     /// Serve routed requests to external targets.
     pub router: bool,
+    /// Comma-separated IPv4 networks offered by a Connector.
+    pub router_cidrs: Option<String>,
     /// Run the cross-organization mode with the objects in this directory.
     pub cross_org_dir: Option<PathBuf>,
     /// Firewall mark for every socket the daemon opens.
@@ -125,6 +129,12 @@ pub struct UpOptions {
     pub state_secret: Option<String>,
     /// Optional Kubernetes namespace override for `state_secret`.
     pub state_secret_namespace: Option<String>,
+    /// Bind address for TCP and UDP forward listeners (defaults to 127.0.0.1).
+    pub forward_bind: std::net::IpAddr,
+    /// Optional Kubernetes ConfigMap name used to mirror public node status.
+    pub status_configmap: Option<String>,
+    /// Optional Kubernetes namespace override for `status_configmap`.
+    pub status_configmap_namespace: Option<String>,
 }
 
 /// Starts the local proxy and, where it can, the DNS on the same address.
@@ -228,10 +238,11 @@ enum SessionEnd {
 /// why the change did not take.
 pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
     let location = StateLocation::directory(options.state_dir.clone());
+    let mut secret_sync = None;
     let mut fallback = None;
     let mut failed_change = None;
     loop {
-        match run_session(options, failed_change.take()).await {
+        match run_session(options, failed_change.take(), &mut secret_sync).await {
             Ok(SessionEnd::Stopped) => return Ok(()),
             Ok(SessionEnd::Restart(previous)) => fallback = Some(previous),
             Err(error) => {
@@ -267,9 +278,12 @@ fn permission_hint(
     error.with_hint(hint.trim_end().to_owned())
 }
 
+type SecretSync = (K8sSecretStore, Arc<tokio::sync::Mutex<StateDigest>>);
+
 async fn run_session(
     options: &UpOptions,
     failed_change: Option<ErrorObject>,
+    secret_sync: &mut Option<SecretSync>,
 ) -> Result<SessionEnd, ErrorObject> {
     if options.state_secret.is_some() && options.ephemeral {
         return Err(ErrorObject::new(
@@ -289,14 +303,7 @@ async fn run_session(
         None => (None, DeclarativeConfig::default()),
     };
     let initial_desired = DeclarativeConfig::merge(&options.static_config, &initial_file_cfg)?;
-    let declared = settings::declared(options, &initial_desired);
-    let saved = if options.ephemeral {
-        latchet_core::state::NodePreferences::default()
-    } else {
-        latchet_core::state::load_preferences(&StateLocation::directory(options.state_dir.clone()))?
-    };
-    let options = &settings::with_saved(options, &saved);
-
+    let declared = settings::startup_declarations(options, &initial_desired);
     let state_dir = options.state_dir.clone();
     if protocol::Client::connect(&state_dir).await.is_ok() {
         return Err(ErrorObject::from_code(ErrorCode::AlreadyRunning));
@@ -316,24 +323,89 @@ async fn run_session(
             .map_err(|error| bypass_mark_error(mark, &error))?;
     }
     latchet_core::sys::create_private_dir(&state_dir).map_err(|error| {
-        ErrorObject::new(
+        let err = ErrorObject::new(
             ErrorCode::IoError,
             format!(
                 "The state directory {} could not be created: {error}.",
                 state_dir.display()
             ),
-        )
+        );
+        match crate::sys::tun::state_dir_permission_hint(&state_dir, &error) {
+            Some(hint) => err.with_hint(hint),
+            None => err,
+        }
     })?;
 
-    let secret_sync = match &options.state_secret {
-        Some(secret_name) => {
-            let store = K8sSecretStore::from_env(
-                secret_name.clone(),
-                options.state_secret_namespace.clone(),
-            )?;
-            let digest = store.pull(&state_dir).await?;
-            Some((store, Arc::new(tokio::sync::Mutex::new(digest))))
-        }
+    // Keep the SDK out from the first state read through logout. CLI probes
+    // use shared locks too, so they still recognize only an SDK as exclusive.
+    let _identity_lock = if options.ephemeral {
+        None
+    } else {
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state_dir.join(latchet_core::state::SDK_LOCK_FILE))
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Could not open the state directory lock: {error}."),
+                )
+            })?;
+        file.try_lock_shared().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => ErrorObject::new(
+                ErrorCode::AlreadyRunning,
+                "An SDK node is using this state directory.",
+            )
+            .with_hint("Stop that node or choose a different state directory."),
+            std::fs::TryLockError::Error(error) => ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not lock the state directory: {error}."),
+            ),
+        })?;
+        Some(file)
+    };
+
+    // Restore once per process. A later pull would overwrite settings
+    // restored on disk after a failed restart.
+    if let (Some(secret_name), None) = (&options.state_secret, secret_sync.as_ref()) {
+        let store =
+            K8sSecretStore::from_env(secret_name.clone(), options.state_secret_namespace.clone())?;
+        let digest = store.pull(&state_dir).await?;
+        *secret_sync = Some((store, Arc::new(tokio::sync::Mutex::new(digest))));
+    }
+    let secret_sync = secret_sync.as_ref();
+
+    let saved = if options.ephemeral {
+        latchet_core::state::NodePreferences::default()
+    } else {
+        latchet_core::state::load_preferences(&StateLocation::directory(options.state_dir.clone()))
+            .map_err(|error| {
+                let kind = if error.code == ErrorCode::PermissionDenied
+                    || error.message.contains("Permission denied")
+                    || error.message.contains("Operation not permitted")
+                {
+                    std::io::ErrorKind::PermissionDenied
+                } else {
+                    std::io::ErrorKind::Other
+                };
+                match crate::sys::tun::state_dir_permission_hint(
+                    &options.state_dir,
+                    &std::io::Error::from(kind),
+                ) {
+                    Some(hint) => error.with_hint(hint),
+                    None => error,
+                }
+            })?
+    };
+    let options = &settings::with_saved(options, &saved);
+
+    let status_publisher = match &options.status_configmap {
+        Some(cm_name) => Some(K8sStatusPublisher::from_env(
+            cm_name.clone(),
+            options.status_configmap_namespace.clone(),
+        )?),
         None => None,
     };
 
@@ -351,12 +423,12 @@ async fn run_session(
     let socket_address = listener.address();
     let started_unix = unix_now();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let waiting = WaitingStatus {
-        state_dir: state_dir.clone(),
-        socket_address: socket_address.clone(),
+    let waiting = WaitingStatus::new(
+        state_dir.clone(),
+        socket_address.clone(),
         started_unix,
-        shutdown: shutdown_tx.clone(),
-    };
+        shutdown_tx.clone(),
+    );
     let immediate_token = read_immediate_join_token(
         options.join.as_deref(),
         options.join_file.as_deref(),
@@ -377,7 +449,11 @@ async fn run_session(
             let Some(path) = options.join_file.as_deref() else {
                 unreachable!("missing immediate token implies join_file is configured");
             };
-            match wait_for_join_file(path, shutdown_rx.clone()).await {
+            let in_kubernetes = is_kubernetes_join_wait(
+                options.state_secret.is_some(),
+                std::env::var("KUBERNETES_SERVICE_HOST").ok().as_deref(),
+            );
+            match wait_for_join_file(path, in_kubernetes, shutdown_rx.clone()).await {
                 JoinResolution::Token(token) => {
                     let _ = phase_tx.send(HandlerPhase::Starting(waiting.clone()));
                     token
@@ -395,7 +471,7 @@ async fn run_session(
     } else {
         StateLocation::directory(state_dir.clone())
     };
-    let mut config = NodeConfig::new(location);
+    let mut config = NodeConfig::new(location).with_daemon(true);
     if let Some(name) = &options.name {
         let name = match NodeName::parse(name) {
             Ok(name) => name,
@@ -409,6 +485,9 @@ async fn run_session(
         };
         config = config.with_name(name);
     }
+    if let Some(hostname) = &options.hostname {
+        config = config.with_hostname(hostname.clone());
+    }
     if let Some(token) = &join_token {
         let credential = match JoinCredential::parse(token) {
             Ok(credential) => credential,
@@ -421,6 +500,10 @@ async fn run_session(
             }
         };
         if let JoinCredential::Token(full) = &credential {
+            waiting.set_control_target(
+                full.endpoints().first().map(ToString::to_string),
+                Some(full.server_key().to_hex()),
+            );
             // Only a first join is probed; see `probe_first_join`. `Node::start`
             // gives up after its own start-up timeout, so while the control
             // plane is not reachable the daemon keeps probing here instead:
@@ -428,8 +511,13 @@ async fn run_session(
             // exit before it answers, and a failed start would report a
             // timeout where the real cause is the unreachable control plane.
             if matches!(latchet_core::state::load(&config.location), Ok(None))
-                && !wait_for_control_plane(&full.endpoints(), options.json, shutdown_rx.clone())
-                    .await
+                && !wait_for_control_plane(
+                    &full.endpoints(),
+                    options.json,
+                    &waiting,
+                    shutdown_rx.clone(),
+                )
+                .await
             {
                 stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
                 return Ok(SessionEnd::Stopped);
@@ -442,6 +530,26 @@ async fn run_session(
     }
     if options.router || initial_desired.router == Some(true) {
         config = config.with_router(true);
+        if let Some(text) = options.router_cidrs.as_deref() {
+            let invalid = || {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "Set --router-cidrs to 1 to 32 comma-separated IPv4 networks.",
+                )
+            };
+            if text.len() > 608 {
+                return Err(invalid());
+            }
+            let ranges = text
+                .split(',')
+                .take(33)
+                .map(|s| latchet_proto::ip::Ipv4Cidr::parse(s).map_err(|_| invalid()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if ranges.len() > 32 {
+                return Err(invalid());
+            }
+            config.router_ranges = Some(ranges.into());
+        }
     }
     if let Some(dir) = &options.cross_org_dir {
         config = config.with_cross_org_dir(dir);
@@ -449,15 +557,50 @@ async fn run_session(
     config.data_plane_thread =
         std::env::var("LATCHET_DATA_PLANE_THREAD").ok().as_deref() == Some("1");
 
+    let saved_node_id = if options.ephemeral {
+        None
+    } else {
+        latchet_core::state::load(&config.location)
+            .ok()
+            .flatten()
+            .map(|state| state.node_id)
+    };
     let node = match Node::start(config).await {
         Ok(node) => node,
         Err(error) => {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+            if join_token.is_none()
+                && matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
+            {
+                if let Some(expected) = saved_node_id {
+                    if latchet_core::state::clear_identity_if_matches(
+                        &StateLocation::directory(state_dir.clone()),
+                        expected,
+                    )? {
+                        if let Some((store, digest)) = secret_sync {
+                            let mut guard = digest.lock().await;
+                            store.push_if_changed(&state_dir, &mut guard).await?;
+                        }
+                    }
+                }
+            }
             return Err(missing_key_hint(error, join_token.is_some()));
         }
     };
 
-    if let Some((store, digest)) = &secret_sync {
+    let want_relay = initial_desired
+        .relay
+        .unwrap_or_else(|| saved.relay_enabled());
+    let mut peer_relay_host_slot: Option<Arc<crate::peer_relay::DaemonPeerRelayHost>> = None;
+    node.install_peer_relay_host_with(|local_id, seed| {
+        let host = crate::peer_relay::DaemonPeerRelayHost::new(local_id, seed, want_relay);
+        peer_relay_host_slot = Some(Arc::clone(&host));
+        host
+    });
+    let peer_relay_host = peer_relay_host_slot.expect("daemon peer-relay host installed");
+    node.set_peer_relay_offer_host(want_relay);
+
+    if let Some((store, digest)) = secret_sync {
         let mut guard = digest.lock().await;
         if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
@@ -522,18 +665,24 @@ async fn run_session(
     // that just moved a large transfer does not stay that big.
     tokio::spawn(crate::sys::malloc::release_when_idle());
 
-    let pump = spawn_event_pump(&node, Arc::clone(&bus));
+    let (removed_tx, mut removed_rx) = oneshot::channel::<ErrorObject>();
+    let pump = spawn_event_pump(&node, Arc::clone(&bus), removed_tx);
     let state = DaemonState {
         inner: Arc::new(StateInner {
             node: node.clone(),
+            peer_relay_host,
             state_dir: state_dir.clone(),
             socket_address,
             started_unix,
             publications: Mutex::new(Publications::default()),
+            egress_proxy: options.ephemeral
+                && status_publisher.is_some()
+                && !options.forward_bind.is_loopback(),
             bus,
             access,
             persist: !options.ephemeral,
-            declared,
+            forward_bind: options.forward_bind,
+            declared: Mutex::new(declared),
             restart: Mutex::new(None),
             setting_error: Mutex::new(failed_change),
         }),
@@ -548,7 +697,7 @@ async fn run_session(
             let _ = node.shutdown().await;
             return Err(error);
         }
-        if let Some((store, digest)) = &secret_sync {
+        if let Some((store, digest)) = secret_sync {
             let mut guard = digest.lock().await;
             if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
                 tracing::warn!(error = %error.message, "could not mirror updated node config to Kubernetes Secret");
@@ -590,7 +739,7 @@ async fn run_session(
         None
     };
 
-    let secret_watcher = secret_sync.as_ref().map(|(store, digest)| {
+    let secret_watcher = secret_sync.map(|(store, digest)| {
         spawn_secret_sync(
             store.clone(),
             state_dir.clone(),
@@ -599,11 +748,18 @@ async fn run_session(
         )
     });
 
+    let status_watcher = status_publisher
+        .map(|publisher| spawn_status_sync(publisher, node.clone(), shutdown_rx.clone()));
+
+    let mut removed_reason: Option<ErrorObject> = None;
     let waiting = wait_shutdown(shutdown_rx);
     let stop = async {
         tokio::select! {
             _ = crate::sys::signal::shutdown() => {}
             _ = waiting => {}
+            Ok(error) = &mut removed_rx => {
+                removed_reason = Some(error);
+            }
         }
     };
     until_stopped(stop, serve, &shutdown_tx).await;
@@ -614,16 +770,32 @@ async fn run_session(
     if let Some(task) = secret_watcher {
         task.abort();
     }
+    if let Some(task) = status_watcher {
+        task.abort();
+    }
     pump.abort();
     access_task.stop().await;
     let _ = node.shutdown().await;
-    if let Some((store, digest)) = &secret_sync {
+    if let Some(error) = &removed_reason {
+        if !options.ephemeral {
+            let _ = latchet_core::state::clear_identity_if_matches(
+                &StateLocation::directory(state_dir.clone()),
+                node.node_id(),
+            );
+        }
+        print_removed(error, options.json);
+    }
+    if let Some((store, digest)) = secret_sync {
         let mut guard = digest.lock().await;
         if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
             tracing::warn!(error = %error.message, "final Kubernetes Secret state flush failed");
         }
     }
-    let restart = state.inner.restart.lock().expect("restart").take();
+    let restart = if removed_reason.is_some() {
+        None
+    } else {
+        state.inner.restart.lock().expect("restart").take()
+    };
     print_stopped(options.json);
     Ok(match restart {
         Some(previous) => SessionEnd::Restart(previous),
@@ -663,13 +835,13 @@ async fn stop_before_ready(
     let _ = serve.await;
 }
 
-/// Points a first start with no key at `latchet login`.
+/// Points a first start with no key at `latchet login` or a join key.
 fn missing_key_hint(error: ErrorObject, had_key: bool) -> ErrorObject {
     if had_key || error.code != ErrorCode::JoinSecretRequired {
         return error;
     }
     error.with_hint(
-        "Run latchet login to sign in with your account, or pass a join key with --join or LATCHET_JOIN.",
+        "Run latchet login to sign in with your account, or pass a join key with LATCHET_JOIN, --join, or latchet up --join-file <path>.",
     )
 }
 
@@ -704,7 +876,30 @@ fn read_immediate_join_token(
     None
 }
 
-async fn wait_for_join_file(path: &Path, mut shutdown_rx: watch::Receiver<bool>) -> JoinResolution {
+fn is_kubernetes_join_wait(state_secret: bool, kubernetes_service_host: Option<&str>) -> bool {
+    state_secret || kubernetes_service_host.is_some_and(|host| !host.trim().is_empty())
+}
+
+fn waiting_for_join_lines(path: &Path, in_kubernetes: bool) -> Vec<String> {
+    if in_kubernetes {
+        return vec![
+            String::from(
+                "latchet: no join key yet. Create the Secret: printf '%s' \"$LATCHET_JOIN\" | kubectl -n latchet create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin",
+            ),
+            String::from("latchet: this pod picks the key up by itself within a minute or two."),
+        ];
+    }
+    vec![format!(
+        "latchet: no join key yet (waiting for {}). Next: write a join key to that file. To sign in with a browser instead, run latchet down, then latchet login.",
+        path.display(),
+    )]
+}
+
+async fn wait_for_join_file(
+    path: &Path,
+    in_kubernetes: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinResolution {
     let mut last_logged: Option<Instant> = None;
     loop {
         if let Ok(raw) = std::fs::read_to_string(path) {
@@ -717,10 +912,9 @@ async fn wait_for_join_file(path: &Path, mut shutdown_rx: watch::Receiver<bool>)
             .map(|when| when.elapsed() >= JOIN_FILE_LOG_INTERVAL)
             .unwrap_or(true);
         if should_log {
-            eprintln!(
-                "latchet: no join key yet. Create the Secret: printf '%s' \"$LATCHET_JOIN\" | kubectl -n latchet create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin"
-            );
-            eprintln!("latchet: this pod picks the key up by itself within a minute or two.");
+            for line in waiting_for_join_lines(path, in_kubernetes) {
+                eprintln!("{line}");
+            }
             last_logged = Some(Instant::now());
         }
         tokio::select! {
@@ -755,6 +949,7 @@ fn control_wait_delay(attempt: u32) -> Duration {
 async fn wait_for_control_plane(
     endpoints: &[latchet_proto::identity::ControlEndpoint],
     json: bool,
+    waiting: &WaitingStatus,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> bool {
     let mut last_notice: Option<Instant> = None;
@@ -771,10 +966,14 @@ async fn wait_for_control_plane(
                 continue;
             }
             probed = crate::cli::probe_first_join(endpoints) => match probed {
-                Ok(()) => return true,
+                Ok(()) => {
+                    waiting.set_last_error(None);
+                    return true;
+                }
                 Err(error) => error,
             },
         };
+        waiting.set_last_error(Some(error.clone()));
         if last_notice.is_none_or(|when| when.elapsed() >= CONTROL_WAIT_NOTICE_INTERVAL) {
             print_waiting(&error, json);
             last_notice = Some(Instant::now());
@@ -992,17 +1191,99 @@ fn spawn_secret_sync(
     })
 }
 
+fn node_status_snapshot(node: &Node) -> Option<NodeStatusSnapshot> {
+    let map = node.netmap()?;
+    let name = map.self_node.name.as_str().to_owned();
+    let suffix = map.network.suffix.clone();
+    let fqdn = format!("{name}.{suffix}");
+    let online = node.status().state.is_registered();
+    Some(NodeStatusSnapshot {
+        name,
+        suffix,
+        fqdn,
+        ip6: map.self_node.ip6.to_string(),
+        node_id: map.self_node.key.to_string(),
+        online,
+    })
+}
+
+fn spawn_status_sync(
+    publisher: K8sStatusPublisher,
+    node: Node,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last = None;
+        let mut interval = tokio::time::interval(SECRET_SYNC_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if let Some(snapshot) = node_status_snapshot(&node) {
+                        if let Err(error) = publisher.publish_if_changed(&snapshot, &mut last).await {
+                            tracing::warn!(error = %error.message, "could not update Kubernetes status ConfigMap");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[derive(Clone)]
 struct WaitingStatus {
     state_dir: PathBuf,
     socket_address: String,
     started_unix: u64,
     shutdown: watch::Sender<bool>,
+    last_error: Arc<Mutex<Option<ErrorObject>>>,
+    control_endpoint: Arc<Mutex<Option<String>>>,
+    server_key: Arc<Mutex<Option<String>>>,
 }
 
 impl WaitingStatus {
-    fn status_view(&self, control_state: &str) -> Result<Value, ErrorObject> {
-        value(StatusView {
+    fn new(
+        state_dir: PathBuf,
+        socket_address: String,
+        started_unix: u64,
+        shutdown: watch::Sender<bool>,
+    ) -> Self {
+        Self {
+            state_dir,
+            socket_address,
+            started_unix,
+            shutdown,
+            last_error: Arc::new(Mutex::new(None)),
+            control_endpoint: Arc::new(Mutex::new(None)),
+            server_key: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_last_error(&self, error: Option<ErrorObject>) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = error;
+        }
+    }
+
+    fn set_control_target(&self, endpoint: Option<String>, server_key: Option<String>) {
+        if let Ok(mut guard) = self.control_endpoint.lock() {
+            *guard = endpoint;
+        }
+        if let Ok(mut guard) = self.server_key.lock() {
+            *guard = server_key;
+        }
+    }
+
+    fn status(&self, control_state: &str) -> StatusView {
+        let last_error = self.last_error.lock().ok().and_then(|guard| guard.clone());
+        let code = last_error.as_ref().map(|e| e.code.as_str().to_owned());
+        StatusView {
+            replicas: Default::default(),
             version: naming::PRODUCT_VERSION.to_owned(),
             commit: (!naming::BUILD_COMMIT.is_empty()).then(|| naming::BUILD_COMMIT.to_owned()),
             node: String::new(),
@@ -1013,8 +1294,8 @@ impl WaitingStatus {
                 state: control_state.to_owned(),
                 attempt: None,
                 delay_ms: None,
-                code: None,
-                error: None,
+                code,
+                error: last_error,
             },
             control_kx: None,
             notice: None,
@@ -1031,12 +1312,48 @@ impl WaitingStatus {
             access: Default::default(),
             saved: Default::default(),
             settings: None,
+            peer_relay: None,
+        }
+    }
+
+    fn status_view(&self, control_state: &str) -> Result<Value, ErrorObject> {
+        value(self.status(control_state))
+    }
+
+    fn doctor_snapshot(&self, control_state: &str) -> Result<Value, ErrorObject> {
+        let (outbound_proxy, outbound_proxy_has_auth, outbound_no_proxy) =
+            view::daemon_outbound_proxy();
+        let control_endpoint = self
+            .control_endpoint
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let server_key = self.server_key.lock().ok().and_then(|guard| guard.clone());
+        value(crate::daemon::view::DoctorSnapshot {
+            status: self.status(control_state),
+            self_node: None,
+            relays: Vec::new(),
+            peers: Vec::new(),
+            expose: Vec::new(),
+            forward: Vec::new(),
+            proxy: None,
+            routes: Vec::new(),
+            router: false,
+            routes_in: Vec::new(),
+            icmp_support: None,
+            tun_check: None,
+            names: Vec::new(),
+            outbound_proxy,
+            outbound_proxy_has_auth,
+            outbound_no_proxy,
+            control_endpoint,
+            server_key,
         })
     }
 
     fn stop(&self) -> Result<Value, ErrorObject> {
         let _ = self.shutdown.send(true);
-        value(json!({ "stopped": true }))
+        value(json!({ "stopped": true, "logged_out": false }))
     }
 }
 
@@ -1066,6 +1383,14 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                     HandlerPhase::Waiting(waiting) => {
                         match method {
                             Method::Status => return waiting.status_view("waiting"),
+                            Method::Doctor => return waiting.doctor_snapshot("waiting"),
+                            Method::Events => {
+                                return value(EventsView {
+                                    events: Vec::new(),
+                                    last_seq: 0,
+                                })
+                            }
+                            Method::LocalProxy => return value(LocalProxyView::default()),
                             Method::Down => return waiting.stop(),
                             _ => return Err(ErrorObject::new(
                                 ErrorCode::ControlUnavailable,
@@ -1078,6 +1403,23 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                     }
                     HandlerPhase::Starting(waiting) => match method {
                         Method::Status => return waiting.status_view("connecting"),
+                        Method::Doctor => return waiting.doctor_snapshot("connecting"),
+                        Method::Events => {
+                            return value(EventsView {
+                                events: Vec::new(),
+                                last_seq: 0,
+                            })
+                        }
+                        Method::LocalProxy => return value(LocalProxyView::default()),
+                        Method::DialCheck => {
+                            return Err(ErrorObject::new(
+                                ErrorCode::ControlUnavailable,
+                                "The daemon is still connecting to the control plane.",
+                            )
+                            .with_hint(
+                                "Wait for the control check to pass, inspect the daemon log, and retry.",
+                            ));
+                        }
                         Method::Down => return waiting.stop(),
                         _ => {
                             // Keep operational calls waiting while Node::start initializes
@@ -1133,6 +1475,30 @@ fn bind_error(error: &std::io::Error) -> ErrorObject {
     }
 }
 
+fn started_lines(status: &StatusView, state_dir: &Path) -> Vec<String> {
+    let running = match &status.name {
+        Some(name) => format!(
+            "{} is running as {name} on {}; state in {}",
+            latchet_proto::naming::PRODUCT_NAME,
+            status.socket,
+            state_dir.display()
+        ),
+        None => format!(
+            "{} is running on {}; state in {}",
+            latchet_proto::naming::PRODUCT_NAME,
+            status.socket,
+            state_dir.display()
+        ),
+    };
+    let detail = match &status.network {
+        Some(network) => format!("Connected to network {} ({}).", network.suffix, network.id),
+        None => String::from(
+            "Not joined to any network yet. Next: run latchet login, or pass a join key with latchet up --join-file <path>.",
+        ),
+    };
+    vec![running, detail]
+}
+
 fn print_started(state: &DaemonState, json_output: bool) {
     let status = state.status();
     if json_output {
@@ -1142,19 +1508,11 @@ fn print_started(state: &DaemonState, json_output: bool) {
         }
         return;
     }
-    match &status.name {
-        Some(name) => println!(
-            "{} is running as {name} on {}; state in {}",
-            latchet_proto::naming::PRODUCT_NAME,
-            status.socket,
-            state.inner.state_dir.display()
-        ),
-        _ => println!(
-            "{} is running on {}; state in {}",
-            latchet_proto::naming::PRODUCT_NAME,
-            status.socket,
-            state.inner.state_dir.display()
-        ),
+    for line in started_lines(&status, &state.inner.state_dir) {
+        println!("{line}");
+    }
+    if let Some(notice) = &status.notice {
+        eprintln!("{}: notice: {notice}", latchet_proto::naming::BINARY_NAME);
     }
 }
 
@@ -1164,6 +1522,62 @@ fn print_stopped(json_output: bool) {
         return;
     }
     println!("{} stopped", latchet_proto::naming::PRODUCT_NAME);
+}
+
+fn is_replaced_error(error: &ErrorObject) -> bool {
+    error.code == ErrorCode::NodeRemoved
+        && (error.message.to_ascii_lowercase().contains("replaced")
+            || error
+                .hint
+                .to_ascii_lowercase()
+                .contains("rejoined with a new identity"))
+}
+
+fn is_network_deleted_error(error: &ErrorObject) -> Option<&str> {
+    let msg_lc = error.message.to_ascii_lowercase();
+    if msg_lc.contains("network") && msg_lc.contains("deleted") {
+        return Some(error.message.as_str());
+    }
+    let hint_lc = error.hint.to_ascii_lowercase();
+    if hint_lc.contains("network") && hint_lc.contains("deleted") {
+        return Some(error.hint.as_str());
+    }
+    None
+}
+
+fn print_removed(error: &ErrorObject, json_output: bool) {
+    let rejoin = "Run `latchet login` for a hosted network. For a self-hosted network, ask the administrator for a new join key.";
+    let (reason, message, hint) = if is_replaced_error(error) {
+        (
+            "replaced",
+            "This machine rejoined with a new identity; exiting old daemon.",
+            "Use the new node on this machine.",
+        )
+    } else if error.code == ErrorCode::NodeExpired {
+        ("expired", "This node's membership expired.", rejoin)
+    } else if let Some(deleted_msg) = is_network_deleted_error(error) {
+        (
+            "removed",
+            deleted_msg,
+            "Ask the administrator which network to join.",
+        )
+    } else {
+        ("removed", "This node was removed.", rejoin)
+    };
+    if json_output {
+        println!(
+            "{}",
+            json!({
+                "event": "removed",
+                "reason": reason,
+                "hint": hint,
+                "code": error.code.as_str(),
+                "message": message,
+            })
+        );
+        return;
+    }
+    eprintln!("{}: {message} {hint}", latchet_proto::naming::BINARY_NAME);
 }
 
 fn unix_now() -> u64 {
@@ -1228,12 +1642,48 @@ impl EventBus {
     }
 }
 
-fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
+fn spawn_event_pump(
+    node: &Node,
+    bus: Arc<EventBus>,
+    removed_tx: oneshot::Sender<ErrorObject>,
+) -> JoinHandle<()> {
     let node = node.clone();
     tokio::spawn(async move {
+        let mut removed_tx = Some(removed_tx);
         let mut events = node.events();
-        while let Some(event) = events.recv().await {
+        // Catch a terminal removal that arrived before the broadcast receiver subscribed.
+        if let ConnectionState::Failed(error) = node.status().state {
+            if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) {
+                if let Some(tx) = removed_tx.take() {
+                    let _ = tx.send(error);
+                }
+                return;
+            }
+        }
+        while let Some(item) = events.recv_or_lag().await {
+            let event = match item {
+                Ok(event) => event,
+                Err(_skipped) => {
+                    if let ConnectionState::Failed(error) = node.status().state {
+                        if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) {
+                            if let Some(tx) = removed_tx.take() {
+                                let _ = tx.send(error);
+                            }
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            };
             match event {
+                NodeEvent::Control(ConnectionState::Failed(error))
+                    if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) =>
+                {
+                    if let Some(tx) = removed_tx.take() {
+                        let _ = tx.send(error);
+                    }
+                    return;
+                }
                 NodeEvent::Connection(connection) => bus.push(EventView {
                     seq: 0,
                     ts: connection.ts,
@@ -1278,6 +1728,22 @@ fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
                     source: Some(ingress.source.to_string()),
                     message: None,
                 }),
+                NodeEvent::AccessRequestUpdate(update) => bus.push(EventView {
+                    seq: 0,
+                    ts: update.decided_at.unwrap_or(update.expires_at),
+                    kind: String::from("access_request"),
+                    node: None,
+                    name: Some(update.target.clone()),
+                    proto: update.proto.as_str().to_owned(),
+                    port: Some(update.port),
+                    result: update.status.as_str().to_owned(),
+                    ingress: None,
+                    source: None,
+                    message: Some(match &update.note {
+                        Some(note) => format!("{} ({note})", update.id),
+                        None => update.id.clone(),
+                    }),
+                }),
                 _ => {}
             }
         }
@@ -1302,10 +1768,12 @@ pub struct DaemonState {
 
 struct StateInner {
     node: Node,
+    peer_relay_host: Arc<crate::peer_relay::DaemonPeerRelayHost>,
     state_dir: PathBuf,
     socket_address: String,
     started_unix: u64,
     publications: Mutex<Publications>,
+    egress_proxy: bool,
     bus: Arc<EventBus>,
     /// The TUN bridge or the local proxy, and how applications reach the
     /// network through them.
@@ -1313,8 +1781,10 @@ struct StateInner {
     /// Whether the node keeps state on disk, which is where the ports and
     /// forwards added by commands are saved.
     persist: bool,
+    /// Bind address used by TCP and UDP forward listeners (defaults to 127.0.0.1).
+    forward_bind: std::net::IpAddr,
     /// Settings the start command or the config file declares.
-    declared: Vec<String>,
+    declared: Mutex<Vec<String>>,
     /// Set when `latchet set` saved a change that needs a new start: the
     /// preferences from before it.
     restart: Mutex<Option<latchet_core::state::NodePreferences>>,
@@ -1335,8 +1805,11 @@ impl DaemonState {
                 self.inner.started_unix,
             )
         };
+        view.replicas = self.inner.node.chosen_replicas();
         view.access = self.inner.access.view();
         view.settings = self.settings_view().ok();
+        view.peer_relay =
+            view::peer_relay_view(&self.inner.node, self.inner.node.peer_relay_offer_host());
         view
     }
 
@@ -1354,6 +1827,9 @@ impl DaemonState {
             let mut publications = self.inner.publications.lock().expect("publications");
             let e = publications.remove_stale_declarative_exposes(&desired.exposes);
             let _ = publications.remove_stale_declarative_forwards(&desired.forwards);
+            if self.inner.egress_proxy {
+                publications.required_forwards = desired.forwards.len();
+            }
             e
         };
         if removed_exposes > 0 {
@@ -1362,9 +1838,29 @@ impl DaemonState {
             tokio::task::yield_now().await;
         }
 
-        if let Some(want_router) = desired.router {
-            if self.inner.node.is_router() != want_router {
-                self.inner.node.set_router(want_router)?;
+        {
+            let mut declared = self.inner.declared.lock().expect("declared settings");
+            let was_declared = declared.iter().any(|name| name == "relay");
+            declared.retain(|name| name != "router" && name != "relay");
+            if let Some(router) = desired.router {
+                declared.push("router".into());
+                if self.inner.node.is_router() != router {
+                    self.inner.node.set_router(router)?;
+                }
+            }
+            let relay = match desired.relay {
+                Some(on) => {
+                    declared.push("relay".into());
+                    Some(on)
+                }
+                None if was_declared => Some(self.saved_preferences()?.relay_enabled()),
+                None => None,
+            };
+            if let Some(on) = relay {
+                if self.inner.node.peer_relay_offer_host() != on {
+                    self.inner.peer_relay_host.set_local_enabled(on);
+                    self.inner.node.set_peer_relay_offer_host(on);
+                }
             }
         }
 
@@ -1452,18 +1948,18 @@ impl DaemonState {
     ) -> Result<(), ErrorObject> {
         let forward = match (&spec.key, &spec.target) {
             (ForwardKey::Tcp(local_port), ForwardTarget::Peer { node, port }) => {
-                let listen = format!("127.0.0.1:{local_port}");
+                let listen = std::net::SocketAddr::new(self.inner.forward_bind, *local_port);
                 let handle = self
                     .inner
                     .node
-                    .forward_tcp(listen, Target::from(node.clone()), *port)
+                    .forward_tcp(listen.to_string(), Target::from(node.clone()), *port)
                     .await?;
                 let local = handle.local_addr();
                 Forwarded::tcp(handle, local, node.clone(), *port).with_declarative(spec.clone())
             }
             (ForwardKey::Udp(local_port), ForwardTarget::Peer { node, port }) => {
                 let peer = self.inner.node.resolve(&Target::from(node.clone()))?;
-                let local = std::net::SocketAddr::from(([127, 0, 0, 1], *local_port));
+                let local = std::net::SocketAddr::new(self.inner.forward_bind, *local_port);
                 let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
                     ErrorObject::new(
                         ErrorCode::IoError,
@@ -1493,11 +1989,16 @@ impl DaemonState {
                     .with_declarative(spec.clone())
             }
             (ForwardKey::Tcp(local_port), ForwardTarget::Via { router, host, port }) => {
-                let listen = format!("127.0.0.1:{local_port}");
+                let listen = std::net::SocketAddr::new(self.inner.forward_bind, *local_port);
                 let handle = self
                     .inner
                     .node
-                    .forward_tcp_via(listen, Target::from(router.clone()), host, *port)
+                    .forward_tcp_via(
+                        listen.to_string(),
+                        Target::from(router.clone()),
+                        host,
+                        *port,
+                    )
                     .await?;
                 let local = handle.local_addr();
                 Forwarded::via(handle, local, router.clone(), host.clone(), *port)
@@ -1628,6 +2129,11 @@ impl DaemonState {
                 let params: PolicyDraftCheckParams = decode(params)?;
                 crate::policy::draft_check(&self.inner.node, &params.policy)
             }
+            Method::RequestAccess => {
+                let params: RequestAccessDaemonParams = decode(params)?;
+                self.request_access(params).await
+            }
+            Method::ListAccessRequests => self.list_access_requests().await,
         }
     }
 
@@ -1721,7 +2227,9 @@ impl DaemonState {
                 let locals = params
                     .ports
                     .iter()
-                    .map(|port| format!("127.0.0.1:{port}"))
+                    .map(|port| {
+                        std::net::SocketAddr::new(self.inner.forward_bind, *port).to_string()
+                    })
                     .collect();
                 (locals, params.udp, false)
             }
@@ -1883,6 +2391,86 @@ impl DaemonState {
         }
     }
 
+    fn check_expose_not_duplicate(
+        &self,
+        proto: Proto,
+        overlay_port: u16,
+    ) -> Result<(), ErrorObject> {
+        let existing = {
+            let publications = self.inner.publications.lock().expect("publications");
+            publications.existing_expose(proto, overlay_port)
+        };
+        if let Some((current_local, is_declarative)) = existing {
+            let udp_flag = if proto == Proto::Udp { " --udp" } else { "" };
+            if is_declarative {
+                return Err(ErrorObject::new(
+                    ErrorCode::ServiceInvalid,
+                    format!(
+                        "Port {overlay_port}/{} is already published by this node (forwarding to {current_local}, declared with --expose or a config file).",
+                        proto.as_str()
+                    ),
+                )
+                .with_hint("Change its target in --expose, LATCHET_EXPOSE, or the config file."));
+            }
+            return Err(ErrorObject::new(
+                ErrorCode::ServiceInvalid,
+                format!(
+                    "Port {overlay_port}/{} is already published by this node (forwarding to {current_local}).",
+                    proto.as_str()
+                ),
+            )
+            .with_hint(format!(
+                "To change its target, stop it first and add the new one: latchet expose del {overlay_port}{udp_flag} && latchet expose add {overlay_port}{udp_flag} --target HOST:PORT"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_forward_not_duplicate(
+        &self,
+        local: &str,
+        udp: bool,
+        unix: bool,
+    ) -> Result<(), ErrorObject> {
+        let existing = {
+            let publications = self.inner.publications.lock().expect("publications");
+            publications.existing_forward(local, udp, unix)
+        };
+        if let Some((existing_target, is_declarative)) = existing {
+            if is_declarative {
+                return Err(ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "Local endpoint {local} is already forwarded by this node (to {existing_target}, declared with --forward or a config file)."
+                    ),
+                )
+                .with_hint(
+                    "Change its target in --forward, LATCHET_FORWARD, or the config file, or pick another local port.",
+                ));
+            }
+            let del_arg = if unix {
+                format!("--unix {local}")
+            } else {
+                let port = local.rsplit_once(':').map_or(local, |(_, p)| p);
+                if udp {
+                    format!("{port} --udp")
+                } else {
+                    port.to_owned()
+                }
+            };
+            return Err(ErrorObject::new(
+                ErrorCode::IoError,
+                format!(
+                    "Local endpoint {local} is already forwarded by this node (to {existing_target})."
+                ),
+            )
+            .with_hint(format!(
+                "To change its target, remove the existing forward first with `latchet forward del {del_arg}`, then run `latchet forward add` again."
+            )));
+        }
+        Ok(())
+    }
+
     async fn expose(&self, params: ExposeParams) -> Result<ExposeView, ErrorObject> {
         let overlay_port = params.as_port.unwrap_or(params.port);
         let target = params
@@ -1899,6 +2487,7 @@ impl DaemonState {
         }
         let view = match proto {
             "udp" => {
+                self.check_expose_not_duplicate(Proto::Udp, overlay_port)?;
                 let local = udp_target(local)?;
                 let listener = self.inner.node.bind_udp(overlay_port).await?;
                 let task = crate::daemon::publications::spawn_udp_forwarder(listener, local);
@@ -1914,6 +2503,7 @@ impl DaemonState {
                 }
             }
             "tcp" => {
+                self.check_expose_not_duplicate(Proto::Tcp, overlay_port)?;
                 let handle = self
                     .inner
                     .node
@@ -1995,6 +2585,7 @@ impl DaemonState {
         udp: bool,
         proxy_protocol: bool,
     ) -> Result<StagedExpose, ErrorObject> {
+        self.check_expose_not_duplicate(if udp { Proto::Udp } else { Proto::Tcp }, port)?;
         let target = format!("{host}:{port}");
         let local = latchet_core::services::parse_target(&target, "local service")?;
         if udp {
@@ -2053,8 +2644,9 @@ impl DaemonState {
         peer: latchet_proto::identity::NodeId,
         udp: bool,
     ) -> Result<Forwarded, ErrorObject> {
+        let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
+        self.check_forward_not_duplicate(&local.to_string(), udp, false)?;
         if udp {
-            let local = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
             let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
                 ErrorObject::new(
                     ErrorCode::IoError,
@@ -2077,7 +2669,7 @@ impl DaemonState {
                 .inner
                 .node
                 .forward_tcp(
-                    format!("127.0.0.1:{local_port}"),
+                    local.to_string(),
                     Target::from(node.to_owned()),
                     remote_port,
                 )
@@ -2095,11 +2687,16 @@ impl DaemonState {
             .resolve(&Target::from(params.node.clone()))?;
         match endpoint {
             ForwardEndpoint::Tcp(local_port) => {
-                let listen = format!("127.0.0.1:{local_port}");
+                let listen = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
+                self.check_forward_not_duplicate(&listen.to_string(), false, false)?;
                 let handle = self
                     .inner
                     .node
-                    .forward_tcp(listen, Target::from(params.node.clone()), params.port)
+                    .forward_tcp(
+                        listen.to_string(),
+                        Target::from(params.node.clone()),
+                        params.port,
+                    )
                     .await?;
                 let local = handle.local_addr();
                 let view = ForwardView {
@@ -2118,7 +2715,8 @@ impl DaemonState {
                 Ok(view)
             }
             ForwardEndpoint::Udp(local_port) => {
-                let local = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
+                let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
+                self.check_forward_not_duplicate(&local.to_string(), true, false)?;
                 let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
                     ErrorObject::new(
                         ErrorCode::IoError,
@@ -2140,12 +2738,13 @@ impl DaemonState {
                 Ok(view)
             }
             ForwardEndpoint::Unix(path) => {
+                let local = path.display().to_string();
+                self.check_forward_not_duplicate(&local, false, true)?;
                 let handle = self
                     .inner
                     .node
                     .forward_unix(path.clone(), Target::from(params.node.clone()), params.port)
                     .await?;
-                let local = path.display().to_string();
                 let view = ForwardView {
                     local: local.clone(),
                     node: params.node.clone(),
@@ -2165,12 +2764,13 @@ impl DaemonState {
     }
 
     async fn forward_via(&self, params: ForwardViaParams) -> Result<ForwardView, ErrorObject> {
-        let listen = format!("127.0.0.1:{}", params.local_port);
+        let listen = std::net::SocketAddr::new(self.inner.forward_bind, params.local_port);
+        self.check_forward_not_duplicate(&listen.to_string(), false, false)?;
         let handle = self
             .inner
             .node
             .forward_tcp_via(
-                listen,
+                listen.to_string(),
                 Target::from(params.node.clone()),
                 &params.host,
                 params.port,
@@ -2309,12 +2909,14 @@ impl DaemonState {
     /// The saved settings, what declares them, and the last failed change.
     fn settings_view(&self) -> Result<settings::SettingsView, ErrorObject> {
         let saved = self.saved_preferences()?;
+        let declared = self.inner.declared.lock().expect("declared settings");
         Ok(settings::SettingsView {
             router: self.inner.node.is_router(),
             tun: self.inner.access.wants_tun(),
-            gateway: self.inner.declared.iter().any(|name| name == "gateway") || saved.gateway,
+            gateway: declared.iter().any(|name| name == "gateway") || saved.gateway,
             local_proxy: self.inner.access.local_proxy().address.clone(),
-            declared: self.inner.declared.clone(),
+            relay: self.inner.node.peer_relay_offer_host(),
+            declared: declared.clone(),
             error: self
                 .inner
                 .setting_error
@@ -2337,11 +2939,27 @@ impl DaemonState {
     /// node again in this process, which `restart` tells the command line.
     fn set_setting(&self, params: settings::SetParams) -> Result<Value, ErrorObject> {
         let change = settings::Change::parse(&params)?;
-        if self.inner.declared.iter().any(|name| name == change.name()) {
+        let declared = self.inner.declared.lock().expect("declared settings");
+        if declared.iter().any(|name| name == change.name()) {
             return Err(settings::declared_error(change.name()));
         }
         if let settings::Change::Router(on) = change {
             self.inner.node.set_router(on)?;
+            *self.inner.setting_error.lock().expect("setting error") = None;
+            return value(json!({ "name": change.name(), "restart": false }));
+        }
+        if let settings::Change::Relay(on) = change {
+            if self.inner.persist {
+                let before = self.saved_preferences()?;
+                let after = change.applied_to(before);
+                if after != before {
+                    let location = StateLocation::directory(self.inner.state_dir.clone());
+                    latchet_core::state::save_preferences(&location, &after)?;
+                }
+            }
+            self.inner.peer_relay_host.set_local_enabled(on);
+            self.inner.node.set_peer_relay_offer_host(on);
+            *self.inner.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
         if !self.inner.persist {
@@ -2354,6 +2972,7 @@ impl DaemonState {
         let before = self.saved_preferences()?;
         let after = change.applied_to(before);
         if after == before {
+            *self.inner.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
         let location = StateLocation::directory(self.inner.state_dir.clone());
@@ -2383,22 +3002,120 @@ impl DaemonState {
             let _ = shutdown.send(true);
         });
         result?;
-        value(json!({ "stopped": true }))
+        // Say so explicitly: an ephemeral node logging out leaves an older
+        // persistent registration in the same directory, which must stay.
+        value(json!({ "stopped": true, "logged_out": params.logout }))
+    }
+
+    async fn request_access(
+        &self,
+        params: RequestAccessDaemonParams,
+    ) -> Result<Value, ErrorObject> {
+        let proto = match params.proto.as_str() {
+            "tcp" => Proto::Tcp,
+            "udp" => Proto::Udp,
+            other => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Unknown protocol {other:?}."),
+                )
+                .with_hint("Use tcp or udp."))
+            }
+        };
+        let mut target = params
+            .target
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if let Some(suffix) = self
+            .inner
+            .node
+            .status()
+            .network
+            .map(|network| network.suffix.to_ascii_lowercase())
+        {
+            let dot_suffix = format!(".{suffix}");
+            if let Some(short) = target.strip_suffix(&dot_suffix) {
+                if !short.contains('.') && NodeName::parse(short).is_ok() {
+                    target = short.to_owned();
+                }
+            }
+        }
+        let wire = latchet_proto::control::RequestAccessParams {
+            target: target.clone(),
+            proto,
+            port: params.port,
+            reason: params.reason.clone(),
+        };
+        wire.validate().map_err(|error| {
+            ErrorObject::new(ErrorCode::InvalidArgument, error.message).with_hint(error.hint)
+        })?;
+        let result = self
+            .inner
+            .node
+            .request_access(wire)
+            .await
+            .map_err(annotate_access_request_error)?;
+        value(AccessRequestSubmitView {
+            id: result.id,
+            target,
+            proto: proto.as_str().to_owned(),
+            port: params.port,
+            reason: params.reason,
+            status: result.status.as_str().to_owned(),
+            deduplicated: result.deduplicated,
+            created_at: result.created_at,
+            expires_at: result.expires_at,
+        })
+    }
+
+    async fn list_access_requests(&self) -> Result<Value, ErrorObject> {
+        let list = self
+            .inner
+            .node
+            .list_access_requests()
+            .await
+            .map_err(annotate_access_request_error)?;
+        let requests = list
+            .requests
+            .into_iter()
+            .map(|item| AccessRequestItemView {
+                id: item.id,
+                target: item.target,
+                proto: item.proto.as_str().to_owned(),
+                port: item.port,
+                reason: item.reason,
+                status: item.status.as_str().to_owned(),
+                note: item.note,
+                created_at: item.created_at,
+                expires_at: item.expires_at,
+                decided_at: item.decided_at,
+            })
+            .collect();
+        value(AccessRequestsView { requests })
     }
 
     async fn dial_check(&self, params: DialCheckParams) -> Result<Value, ErrorObject> {
         let target = Target::from(params.node.clone());
-        let peer = self.inner.node.resolve(&target)?;
+
         let started = Instant::now();
         let dial = async {
             match params.proto.as_str() {
                 "udp" => {
-                    let socket = self.inner.node.dial_udp(peer, params.port).await?;
+                    let socket = self
+                        .inner
+                        .node
+                        .dial_udp_target(&target, params.port)
+                        .await?;
                     socket.close();
                     Ok::<(), ErrorObject>(())
                 }
                 _ => {
-                    let stream = self.inner.node.dial_tcp(peer, params.port).await?;
+                    let stream = self
+                        .inner
+                        .node
+                        .dial_tcp_target(&target, params.port)
+                        .await?;
                     drop(stream);
                     Ok(())
                 }
@@ -2406,6 +3123,11 @@ impl DaemonState {
         };
         let (result, code) = match tokio::time::timeout(Duration::from_secs(10), dial).await {
             Ok(Ok(())) => ("ok".to_owned(), None),
+            Ok(Err(error))
+                if matches!(error.code, ErrorCode::NotFound | ErrorCode::InvalidName) =>
+            {
+                return Err(error)
+            }
             Ok(Err(error)) => (
                 dial_result(error.code).to_owned(),
                 Some(error.code.as_str().to_owned()),
@@ -2670,6 +3392,32 @@ struct PolicyDraftCheckParams {
     policy: Value,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestAccessDaemonParams {
+    target: String,
+    #[serde(default = "default_proto")]
+    proto: String,
+    port: u16,
+    reason: String,
+}
+
+fn annotate_access_request_error(error: ErrorObject) -> ErrorObject {
+    if matches!(
+        error.code,
+        ErrorCode::UnknownMethod | ErrorCode::Unsupported
+    ) {
+        return ErrorObject::new(
+            error.code,
+            "This control server does not support node-side access requests.",
+        )
+        .with_hint(
+            "Upgrade the control server or ask an administrator to allow this access in policy.",
+        );
+    }
+    error
+}
+
 /// How long a ping waits for a name that is not in the map yet.
 const PING_NAME_WAIT: Duration = Duration::from_secs(2);
 
@@ -2899,6 +3647,11 @@ mod tests {
         let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
         let hinted = missing_key_hint(error.clone(), false);
         assert!(hinted.hint.contains("latchet login"), "{}", hinted.hint);
+        assert!(
+            hinted.hint.contains("latchet up --join-file"),
+            "{}",
+            hinted.hint
+        );
         // A rejected key keeps the server's own hint.
         assert_eq!(
             missing_key_hint(error, true).hint,
@@ -2906,6 +3659,104 @@ mod tests {
         );
         let other = ErrorObject::from_code(ErrorCode::StateCorrupt);
         assert_eq!(missing_key_hint(other.clone(), false).hint, other.hint);
+    }
+
+    #[test]
+    fn started_lines_reports_connected_network_or_next_step() {
+        use crate::daemon::view::{ControlView, NetworkView};
+
+        let mut status = StatusView {
+            replicas: Default::default(),
+            version: String::from("0.2.0"),
+            commit: None,
+            node: String::from("node1"),
+            name: Some(String::from("alice")),
+            ip6: None,
+            network: None,
+            control: ControlView {
+                state: String::from("connecting"),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            },
+            control_kx: None,
+            notice: None,
+            ready: false,
+            map_version: 0,
+            peers: 0,
+            published: 0,
+            state_dir: String::from("/tmp/state"),
+            socket: String::from("/tmp/state/daemon.sock"),
+            started_unix: 1,
+            router: false,
+            routes_waiting: Vec::new(),
+            tun: None,
+            access: Default::default(),
+            saved: Default::default(),
+            settings: None,
+            peer_relay: None,
+        };
+        let state_dir = Path::new("/tmp/state");
+        let unjoined = started_lines(&status, state_dir);
+        assert_eq!(unjoined.len(), 2);
+        assert!(unjoined[0].contains("alice"), "{}", unjoined[0]);
+        assert!(unjoined[1].contains("latchet login"), "{}", unjoined[1]);
+        assert!(
+            unjoined[1].contains("latchet up --join-file"),
+            "{}",
+            unjoined[1]
+        );
+
+        status.network = Some(NetworkView {
+            id: String::from("net_demo"),
+            suffix: String::from("latchet.internal"),
+        });
+        let joined = started_lines(&status, state_dir);
+        assert_eq!(joined.len(), 2);
+        assert!(
+            joined[1].contains("Connected to network latchet.internal (net_demo)."),
+            "{}",
+            joined[1]
+        );
+    }
+
+    #[test]
+    fn waiting_for_join_lines_guides_both_standalone_and_kubernetes_runs() {
+        let path = Path::new("/tmp/join.token");
+        assert!(!is_kubernetes_join_wait(false, None));
+        assert!(!is_kubernetes_join_wait(false, Some("  ")));
+        assert!(is_kubernetes_join_wait(false, Some("10.43.0.1")));
+        assert!(is_kubernetes_join_wait(true, None));
+
+        let standalone =
+            waiting_for_join_lines(path, is_kubernetes_join_wait(false, None)).join("\n");
+        assert!(standalone.contains("no join key yet"), "{standalone}");
+        assert!(
+            standalone.contains("waiting for /tmp/join.token"),
+            "{standalone}"
+        );
+        assert!(
+            standalone.contains("run latchet down, then latchet login"),
+            "{standalone}"
+        );
+
+        let k8s_statefulset =
+            waiting_for_join_lines(path, is_kubernetes_join_wait(false, Some("10.43.0.1")))
+                .join("\n");
+        assert!(
+            k8s_statefulset.contains("no join key yet"),
+            "{k8s_statefulset}"
+        );
+        assert!(
+            k8s_statefulset.contains("kubectl -n latchet create secret generic latchet-join"),
+            "{k8s_statefulset}"
+        );
+
+        let k8s_secret =
+            waiting_for_join_lines(path, is_kubernetes_join_wait(true, None)).join("\n");
+        assert!(k8s_secret.contains("no join key yet"), "{k8s_secret}");
+        assert!(k8s_secret.contains("kubectl"), "{k8s_secret}");
     }
 
     #[test]
@@ -2949,12 +3800,12 @@ mod tests {
     #[tokio::test]
     async fn switchable_handler_waits_across_starting_and_rejects_when_waiting_or_stopped() {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let waiting = WaitingStatus {
-            state_dir: PathBuf::from("/tmp/latchet-test"),
-            socket_address: String::from("/tmp/latchet-test/daemon.sock"),
-            started_unix: 1,
-            shutdown: shutdown_tx,
-        };
+        let waiting = WaitingStatus::new(
+            PathBuf::from("/tmp/latchet-test"),
+            String::from("/tmp/latchet-test/daemon.sock"),
+            1,
+            shutdown_tx,
+        );
         let (phase_tx, phase_rx) = watch::channel(HandlerPhase::Waiting(waiting.clone()));
         let handler = SwitchableHandler { phase: phase_rx };
 
@@ -3005,6 +3856,47 @@ mod tests {
             .await
             .expect_err("stopped down reports not_running");
         assert_eq!(down.code, ErrorCode::NotRunning);
+        drop(shutdown_rx);
+    }
+
+    #[tokio::test]
+    async fn switchable_handler_answers_doctor_immediately_while_starting() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let waiting = WaitingStatus::new(
+            PathBuf::from("/tmp/latchet-test"),
+            String::from("/tmp/latchet-test/daemon.sock"),
+            1,
+            shutdown_tx,
+        );
+        let (_phase_tx, phase_rx) = watch::channel(HandlerPhase::<ReadyStub>::Starting(waiting));
+        let handler = SwitchableHandler { phase: phase_rx };
+
+        let doctor = tokio::time::timeout(
+            Duration::from_millis(500),
+            handler.handle(Method::Doctor, json!({})),
+        )
+        .await
+        .expect("doctor must not block while daemon is starting")
+        .expect("doctor snapshot");
+        assert_eq!(doctor["status"]["control"]["state"], "connecting");
+
+        let events = tokio::time::timeout(
+            Duration::from_millis(500),
+            handler.handle(Method::Events, json!({})),
+        )
+        .await
+        .expect("events must not block while daemon is starting")
+        .expect("events view");
+        assert_eq!(events["last_seq"], 0);
+
+        let local_proxy = tokio::time::timeout(
+            Duration::from_millis(500),
+            handler.handle(Method::LocalProxy, json!({})),
+        )
+        .await
+        .expect("local_proxy must not block while daemon is starting")
+        .expect("local_proxy view");
+        assert_eq!(local_proxy["enabled"], false);
         drop(shutdown_rx);
     }
 }

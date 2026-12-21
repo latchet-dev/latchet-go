@@ -142,6 +142,10 @@ pub enum Method {
     PolicyExplain,
     /// Validate a policy draft and diff it against this node's view.
     PolicyDraftCheck,
+    /// Submit an access request to the control plane for administrator review.
+    RequestAccess,
+    /// List this node's submitted access requests and their current status.
+    ListAccessRequests,
 }
 
 impl Method {
@@ -171,6 +175,8 @@ impl Method {
             Method::DialCheck => "dial_check",
             Method::PolicyExplain => "policy_explain",
             Method::PolicyDraftCheck => "policy_draft_check",
+            Method::RequestAccess => "request_access",
+            Method::ListAccessRequests => "list_access_requests",
         }
     }
 
@@ -200,6 +206,8 @@ impl Method {
             "dial_check" => Method::DialCheck,
             "policy_explain" => Method::PolicyExplain,
             "policy_draft_check" => Method::PolicyDraftCheck,
+            "request_access" => Method::RequestAccess,
+            "list_access_requests" => Method::ListAccessRequests,
             _ => return None,
         })
     }
@@ -351,16 +359,18 @@ impl Client {
             write_frame(&mut self.stream, &payload).await?;
             read_frame(&mut self.stream).await
         };
-        let response = match tokio::time::timeout(CALL_TIMEOUT, call).await {
-            Ok(Ok(body)) => decode_response(&body)?,
-            Ok(Err(error)) => return Err(io_error(error)),
-            Err(_) => {
-                return Err(ErrorObject::new(
+        let response =
+            match tokio::time::timeout(CALL_TIMEOUT, call).await {
+                Ok(Ok(body)) => decode_response(&body)?,
+                Ok(Err(error)) => return Err(io_error(error)),
+                Err(_) => return Err(ErrorObject::new(
                     ErrorCode::Timeout,
                     "The daemon did not answer in time.",
-                ))
-            }
-        };
+                )
+                .with_hint(
+                    "Run latchet status to check the daemon, inspect the daemon log, and retry.",
+                )),
+            };
         if response.id != id {
             return Err(ErrorObject::new(
                 ErrorCode::IoError,
@@ -487,15 +497,175 @@ fn permission_denied_error(state_dir: &Path, system_dir: Option<&Path>) -> Error
     }
 }
 
+/// A connecting 0.2.0 daemon replies only `stopped`. A completed logout
+/// removes the saved registration before the reply.
+pub(crate) fn logout_completed(state_dir: &Path, reply: &Value) -> bool {
+    reply["logged_out"]
+        .as_bool()
+        .unwrap_or_else(|| !crate::sys::state_dir::has_registration(state_dir))
+}
+
+/// What CLI operation failed because an embedded SDK process owns the state directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SdkCliAction {
+    Inspect,
+    Stop,
+    Doctor,
+    Logout,
+    Login,
+}
+
+/// Builds a clear error when no CLI daemon socket is present, while an
+/// embedded SDK process actively holds `state_dir`.
+pub(crate) fn sdk_process_running_error(
+    state_dir: &Path,
+    sdk: &latchet_core::state::ActiveSdkProcess,
+    action: SdkCliAction,
+) -> ErrorObject {
+    let pid_text = sdk
+        .pid
+        .map(|pid| format!(" (pid {pid})"))
+        .unwrap_or_default();
+    let message = format!(
+        "No CLI daemon is running for {}; an SDK process{pid_text} is running with this state directory.",
+        state_dir.display()
+    );
+    let (code, hint) = match action {
+        SdkCliAction::Inspect => (
+            ErrorCode::NotRunning,
+            String::from(
+                "SDK nodes run inside your application and do not open a CLI daemon socket. Inspect the node through the SDK (node.status() or node.peers()) instead of the CLI, and do not start latchet up on the same state directory.",
+            ),
+        ),
+        SdkCliAction::Stop => (
+            ErrorCode::NotRunning,
+            match sdk.pid {
+                Some(pid) => format!(
+                    "latchet down only stops a CLI daemon. Stop the SDK node by calling shutdown() in your application or stopping process {pid}."
+                ),
+                None => String::from(
+                    "latchet down only stops a CLI daemon. Stop the SDK node by calling shutdown() in your application or stopping that process.",
+                ),
+            },
+        ),
+        SdkCliAction::Doctor => (
+            ErrorCode::NotRunning,
+            String::from(
+                "SDK nodes run inside your application and do not open a CLI daemon socket, so latchet doctor cannot query the live SDK node or reuse its saved key safely. Inspect the node through the SDK (node.status(), node.peers(), node.events()), or run latchet doctor with a separate state directory and join key to test network reachability.",
+            ),
+        ),
+        SdkCliAction::Logout => (
+            ErrorCode::AlreadyRunning,
+            match sdk.pid {
+                Some(pid) => format!(
+                    "Stop the SDK node (call shutdown() in your application or stop process {pid}) before running latchet logout on this state directory."
+                ),
+                None => String::from(
+                    "Stop the SDK node before running latchet logout on this state directory.",
+                ),
+            },
+        ),
+        SdkCliAction::Login => (
+            ErrorCode::AlreadyRunning,
+            match sdk.pid {
+                Some(pid) => format!(
+                    "Stop the SDK node (process {pid}) before signing in on this state directory, or pass a different --state-dir."
+                ),
+                None => String::from(
+                    "Stop the SDK node before signing in on this state directory, or pass a different --state-dir.",
+                ),
+            },
+        ),
+    };
+    ErrorObject::new(code, message).with_hint(hint)
+}
+
 fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject {
+    if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+        return sdk_process_running_error(state_dir, &sdk, SdkCliAction::Inspect);
+    }
+    let user_installer_dir = crate::sys::state_dir::user_installer_state_dir();
+    let system_service = crate::sys::state_dir::system_service_installed();
+    let user_service = crate::sys::state_dir::user_service_installed();
+    let has_registration = crate::sys::state_dir::has_registration(state_dir);
+    let has_saved_state = crate::sys::state_dir::has_saved_state(state_dir);
+    let system_has_socket = system_dir.is_some_and(crate::sys::state_dir::has_daemon_socket);
+    not_running_error_with(
+        state_dir,
+        system_dir,
+        system_service,
+        user_installer_dir.as_deref(),
+        user_service,
+        has_registration,
+        has_saved_state,
+        system_has_socket,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn not_running_error_with(
+    state_dir: &Path,
+    system_dir: Option<&Path>,
+    system_service: bool,
+    user_installer_dir: Option<&Path>,
+    user_service: bool,
+    has_registration: bool,
+    has_saved_state: bool,
+    system_has_socket: bool,
+) -> ErrorObject {
+    if system_service && system_dir == Some(state_dir) {
+        let start_cmd = crate::sys::state_dir::system_start_command();
+        if !has_registration {
+            return ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The Latchet system service is installed at {}, but it is not running and this machine is not logged in.",
+                    state_dir.display()
+                ),
+            )
+            .with_hint(format!(
+                "Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically)."
+            ));
+        }
+        return ErrorObject::new(
+            ErrorCode::NotRunning,
+            format!(
+                "The Latchet system service is installed at {}, but it is not running.",
+                state_dir.display()
+            ),
+        )
+        .with_hint(format!("Start it with {start_cmd}."));
+    }
+    if user_service && user_installer_dir == Some(state_dir) {
+        let start_cmd = crate::sys::state_dir::user_start_command(true, state_dir);
+        if !has_registration {
+            return ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The Latchet user service is installed at {}, but it is not running and this machine is not logged in.",
+                    state_dir.display()
+                ),
+            )
+            .with_hint(format!(
+                "Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically)."
+            ));
+        }
+        return ErrorObject::new(
+            ErrorCode::NotRunning,
+            format!(
+                "The Latchet user service is installed at {}, but it is not running.",
+                state_dir.display()
+            ),
+        )
+        .with_hint(format!("Start it with {start_cmd}."));
+    }
     let message = format!("No daemon is running for {}.", state_dir.display());
-    let has_identity = state_dir.join("node.key").exists() || state_dir.join("state.json").exists();
     let hint = match system_dir {
-        Some(sys) if state_dir != sys && crate::sys::state_dir::has_daemon_socket(sys) => format!(
+        Some(sys) if state_dir != sys && system_has_socket => format!(
             "Start one with latchet up, or omit --state-dir to use the system daemon at {}.",
             sys.display()
         ),
-        _ if !has_identity => String::from(
+        _ if !has_saved_state => String::from(
             "Run latchet login to sign in and start the node, or latchet up if you already have a join key.",
         ),
         _ => ErrorCode::NotRunning.hint().to_owned(),
@@ -513,6 +683,24 @@ fn io_error(error: io::Error) -> ErrorObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ephemeral node can run from a directory that still holds an older
+    /// persistent registration; its logout reply must not be read as "the
+    /// daemon only stopped", or the CLI goes on to log out the saved node too.
+    #[test]
+    fn an_explicit_logout_reply_wins_over_a_saved_registration() {
+        let dir = std::env::temp_dir().join(format!("latchet-logout-reply-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join(latchet_proto::naming::STATE_FILE), b"{}").expect("state");
+        let explicit = logout_completed(
+            &dir,
+            &serde_json::json!({ "stopped": true, "logged_out": true }),
+        );
+        let stop_only = logout_completed(&dir, &serde_json::json!({ "stopped": true }));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert!(explicit);
+        assert!(!stop_only);
+    }
 
     /// A daemon of another release answers in its own version. The command
     /// used to try to read that answer as its own shape and report a
@@ -641,5 +829,66 @@ mod tests {
         assert_eq!(other_error.code, ErrorCode::PermissionDenied);
         assert!(other_error.message.contains("/tmp/other-user-state"));
         assert!(other_error.hint.contains("owns that state directory"));
+    }
+
+    #[test]
+    fn not_running_error_reports_stopped_unjoined_system_and_user_services() {
+        let sys_dir = Path::new("/var/lib/latchet");
+        let user_dir = Path::new("/home/u/.latchet");
+
+        let sys_unjoined = not_running_error_with(
+            sys_dir,
+            Some(sys_dir),
+            true,
+            Some(user_dir),
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(sys_unjoined.code, ErrorCode::NotRunning);
+        assert!(sys_unjoined.message.contains("/var/lib/latchet"));
+        assert!(sys_unjoined.message.contains("not logged in"));
+        assert!(sys_unjoined.hint.contains("latchet login"));
+        assert!(sys_unjoined
+            .hint
+            .contains(crate::sys::state_dir::system_start_command()));
+        assert!(!sys_unjoined.hint.contains("latchet up"));
+
+        let sys_joined = not_running_error_with(
+            sys_dir,
+            Some(sys_dir),
+            true,
+            Some(user_dir),
+            false,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(sys_joined.code, ErrorCode::NotRunning);
+        assert!(sys_joined.message.contains("/var/lib/latchet"));
+        assert!(!sys_joined.message.contains("not logged in"));
+        assert!(sys_joined
+            .hint
+            .contains(crate::sys::state_dir::system_start_command()));
+        assert!(!sys_joined.hint.contains("latchet up"));
+
+        let user_unjoined = not_running_error_with(
+            user_dir,
+            Some(sys_dir),
+            false,
+            Some(user_dir),
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(user_unjoined.code, ErrorCode::NotRunning);
+        assert!(user_unjoined.message.contains("/home/u/.latchet"));
+        assert!(user_unjoined.message.contains("not logged in"));
+        assert!(user_unjoined.hint.contains("latchet login"));
+        assert!(user_unjoined
+            .hint
+            .contains(&crate::sys::state_dir::user_start_command(true, user_dir)));
     }
 }

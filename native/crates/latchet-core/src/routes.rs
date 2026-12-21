@@ -70,6 +70,7 @@ pub fn decide(
 }
 
 /// Decides whether a routed ICMP echo request may be attempted and how.
+#[cfg(feature = "daemon")]
 pub fn decide_icmp(
     routes: &[RouteIn],
     src: NodeId,
@@ -91,6 +92,7 @@ pub fn decide_icmp(
 }
 
 /// Filters resolved IPv4 addresses for a routed ICMP echo request.
+#[cfg(feature = "daemon")]
 pub fn filter_icmp_addresses(
     routes: &[RouteIn],
     src: NodeId,
@@ -232,22 +234,18 @@ pub fn address_is_plausible(ip: Ipv4Addr) -> bool {
 /// skipped, which is what the protocol asks for when a name has several
 /// addresses. Returns None when none of them connected.
 pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
-    let deadline = Instant::now() + VIA_TOTAL_CONNECT_TIMEOUT;
-    for address in addresses {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        let attempt = tokio::time::timeout(
-            remaining.min(VIA_CONNECT_TIMEOUT),
-            crate::egress::connect_tcp(address),
-        )
-        .await;
-        if let Ok(Ok(stream)) = attempt {
-            return Some(stream);
-        }
-    }
-    None
+    let limit = if addresses.len() <= 1 {
+        VIA_CONNECT_TIMEOUT
+    } else {
+        VIA_TOTAL_CONNECT_TIMEOUT
+    };
+    tokio::time::timeout(
+        limit,
+        crate::egress::connect_tcp_addrs(addresses.iter().copied()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
 }
 
 /// One per-source admission of VIA requests on a router.
@@ -532,6 +530,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn decide_icmp_requires_explicit_icmp_and_enforces_exit_boundaries() {
         let source = key(1);

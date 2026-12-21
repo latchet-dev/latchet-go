@@ -10,7 +10,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "daemon")]
+use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
@@ -18,12 +20,15 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use latchet_proto::control::{ConnectionEvent, EventResult, RegisterResult};
+use latchet_proto::control::{
+    AccessRequestUpdate, ConnectionEvent, EventResult, ListAccessRequestsResult, RegisterResult,
+    RequestAccessParams, RequestAccessResult,
+};
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
 use latchet_proto::netmap::Network;
-use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, Peer, RelayId, Service};
+use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, RelayId, Service};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
 use serde::{Deserialize, Serialize};
@@ -40,7 +45,9 @@ pub use crate::path::ProbeTransportMode;
 use crate::path::{self, PathLayer};
 use crate::proxy::ProxySettings;
 use crate::server_key::{NextServerKey, ServerKeyTrust};
-use crate::services::{ExposeOptions, ServiceHost, Services};
+#[cfg(feature = "daemon")]
+use crate::services::ExposeOptions;
+use crate::services::{ServiceHost, Services};
 #[cfg(feature = "transport-probe")]
 pub use crate::session::PeerTransportStats;
 use crate::session::{
@@ -240,6 +247,8 @@ pub enum NodeEvent {
         /// How many streams were still unacknowledged.
         streams: usize,
     },
+    /// A decision update pushed by the control plane for one of this node's access requests.
+    AccessRequestUpdate(AccessRequestUpdate),
 }
 
 /// What the node knows about one peer.
@@ -295,7 +304,10 @@ pub enum Target {
 impl Target {
     /// Resolves the target against a network map.
     pub fn resolve(&self, netmap: &Netmap) -> Result<NodeId, ErrorObject> {
-        self.resolve_with_names(netmap, |peer| Some(&peer.name))
+        self.candidates(netmap)?
+            .first()
+            .copied()
+            .ok_or_else(|| not_visible(&self.as_text()))
     }
 
     /// Every node the target can mean, best guess first.
@@ -304,30 +316,19 @@ impl Target {
     /// visible nodes behind it, in the fixed order the map carries them; the
     /// caller picks one when it connects.
     pub fn candidates(&self, netmap: &Netmap) -> Result<Vec<NodeId>, ErrorObject> {
-        self.candidates_with_names(netmap, |peer| Some(&peer.name))
+        self.candidates_with_names(netmap, None)
+            .map(|(keys, _)| keys)
     }
 
-    fn resolve_with_names<'a>(
+    fn candidates_with_names(
         &self,
-        netmap: &'a Netmap,
-        name: impl Fn(&'a Peer) -> Option<&'a NodeName>,
-    ) -> Result<NodeId, ErrorObject> {
-        let candidates = self.candidates_with_names(netmap, name)?;
-        candidates
-            .first()
-            .copied()
-            .ok_or_else(|| not_visible(&self.as_text()))
-    }
-
-    fn candidates_with_names<'a>(
-        &self,
-        netmap: &'a Netmap,
-        name: impl Fn(&'a Peer) -> Option<&'a NodeName>,
-    ) -> Result<Vec<NodeId>, ErrorObject> {
+        netmap: &Netmap,
+        lock: Option<&crate::lock::NetworkLock>,
+    ) -> Result<(Vec<NodeId>, bool), ErrorObject> {
         match self {
             Target::Key(key) => {
                 if netmap.peers.iter().any(|peer| peer.key == *key) {
-                    Ok(vec![*key])
+                    Ok((vec![*key], false))
                 } else {
                     Err(not_visible(&key.short()))
                 }
@@ -336,23 +337,42 @@ impl Target {
                 if text.len() > MAX_TARGET_NAME {
                     return Err(invalid_name(text));
                 }
+                let normalized = text.trim_end_matches('.').to_ascii_lowercase();
+                let text = normalized.as_str();
                 let plain = NodeName::parse(text).ok();
                 let suffix = netmap.network.suffix.as_str();
                 // A node name wins over a custom name: the node's own name is
                 // the same on every machine and never moves.
+                if plain.as_ref() == Some(&netmap.self_node.name)
+                    || text == netmap.self_node.name.with_suffix(suffix)
+                {
+                    if lock.is_some_and(|l| l.own_name_is_ambiguous()) {
+                        return Err(not_visible(text));
+                    }
+                    return Ok((vec![netmap.self_node.key], false));
+                }
                 if let Some(peer) = netmap.peers.iter().find(|peer| {
-                    name(peer).is_some_and(|name| {
-                        plain.as_ref() == Some(name) || *text == name.with_suffix(suffix)
+                    let signed = match lock {
+                        Some(l) => l.dial_name(peer.key),
+                        None => Some(&peer.name),
+                    };
+                    signed.is_some_and(|name| {
+                        plain.as_ref() == Some(name) || text == name.with_suffix(suffix)
                     })
                 }) {
-                    return Ok(vec![peer.key]);
+                    return Ok((vec![peer.key], false));
                 }
-                if let Some(entry) = netmap
-                    .names
-                    .as_deref()
-                    .and_then(|names| latchet_proto::names::lookup_name(names, text))
-                {
-                    return Ok(entry.targets.iter().map(|target| target.node()).collect());
+                if let Some(entry) = netmap.names.as_deref().and_then(|names| match &plain {
+                    Some(label) => {
+                        let fqdn = label.with_suffix(suffix);
+                        names.iter().find(|n| n.name == fqdn)
+                    }
+                    None => latchet_proto::names::lookup_name(names, text),
+                }) {
+                    return Ok((
+                        entry.targets.iter().map(|target| target.node()).collect(),
+                        true,
+                    ));
                 }
                 if plain.is_none() && !text.ends_with(suffix) {
                     Err(invalid_name(text))
@@ -413,8 +433,24 @@ fn invalid_name(text: &str) -> ErrorObject {
     )
 }
 
+/// Hook installed by callers that enable gateway mode, so binaries that never
+/// enable gateway mode dead-strip `crate::gateway` under LTO.
+type GatewayStarter = fn(&Node) -> Result<(), ErrorObject>;
+
+/// Hook installed by callers that enable router mode, so binaries that never
+/// enable router mode dead-strip router-serving code under LTO.
+#[cfg(feature = "router")]
+type RouterEnabler = fn(&SessionLayer);
+
+/// Installs the router-serving handlers on a live session layer.
+#[cfg(feature = "router")]
+#[doc(hidden)]
+pub fn enable_router_on_session(session: &SessionLayer) {
+    session.set_router(true);
+}
+
 /// Everything [Node::start] needs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NodeConfig {
     /// Where the key and the assigned identity live.
     pub location: StateLocation,
@@ -435,6 +471,9 @@ pub struct NodeConfig {
     /// Only a node that joined with the `gateway` tag receives any entry, so a
     /// node without the tag runs exactly as before.
     pub gateway: bool,
+    /// Lazy hook invoked when gateway mode is enabled.
+    #[doc(hidden)]
+    pub gateway_starter: Option<GatewayStarter>,
     /// Serve routed requests to external targets, and remember that choice.
     ///
     /// This is the node's own consent: the policy must also compile a route
@@ -443,6 +482,13 @@ pub struct NodeConfig {
     /// the state directory and stays on at the next start without the flag.
     /// Without consent every routed request is answered with status 2.
     pub router: bool,
+    /// Optional local ceiling on destinations, independent of admin policy.
+    #[cfg(feature = "daemon")]
+    pub router_ranges: Option<Arc<[latchet_proto::ip::Ipv4Cidr]>>,
+    /// Lazy hook invoked when router mode is active on the session layer.
+    #[cfg(feature = "router")]
+    #[doc(hidden)]
+    pub router_enabler: Option<RouterEnabler>,
     /// Run the cross-organization mode with the objects in this directory.
     ///
     /// Only meaningful together with [NodeConfig::router]: the connector then
@@ -466,6 +512,33 @@ pub struct NodeConfig {
     /// runtime. Off by default; the daemon enables it with
     /// LATCHET_DATA_PLANE_THREAD=1 when the operator asks for it.
     pub data_plane_thread: bool,
+    /// Optional informational hostname sent during registration instead of the
+    /// operating system host name (1..=253 printable ASCII `0x21..=0x7e`).
+    pub hostname: Option<String>,
+    /// True when started by the CLI daemon or CLI tooling rather than an
+    /// embedded SDK process. Embedded SDK nodes hold `sdk.lock` in their state
+    /// directory so CLI commands can tell them apart from a stopped daemon.
+    pub daemon: bool,
+}
+
+impl fmt::Debug for NodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("location", &self.location)
+            .field("token", &self.token)
+            .field("short_key", &self.short_key)
+            .field("name", &self.name)
+            .field("gateway", &self.gateway)
+            .field("router", &self.router)
+            .field("cross_org_dir", &self.cross_org_dir)
+            .field("outbound_proxy", &self.outbound_proxy)
+            .field("no_proxy", &self.no_proxy)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field("data_plane_thread", &self.data_plane_thread)
+            .field("hostname", &self.hostname)
+            .field("daemon", &self.daemon)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NodeConfig {
@@ -477,13 +550,26 @@ impl NodeConfig {
             short_key: None,
             name: None,
             gateway: false,
+            gateway_starter: None,
             router: false,
+            #[cfg(feature = "daemon")]
+            router_ranges: None,
+            #[cfg(feature = "router")]
+            router_enabler: Some(enable_router_on_session),
             cross_org_dir: None,
             outbound_proxy: None,
             no_proxy: None,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             data_plane_thread: false,
+            hostname: None,
+            daemon: false,
         }
+    }
+
+    /// Marks this node as owned by the CLI daemon rather than an embedded SDK.
+    pub fn with_daemon(mut self, daemon: bool) -> Self {
+        self.daemon = daemon;
+        self
     }
 
     /// Runs the cross-organization mode with the objects in this directory.
@@ -523,6 +609,12 @@ impl NodeConfig {
         self
     }
 
+    /// Sets the informational hostname reported during registration.
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        self.hostname = Some(hostname.into());
+        self
+    }
+
     /// Adds the join key used for the first registration.
     pub fn with_token(mut self, token: JoinToken) -> Self {
         self.token = Some(token);
@@ -545,6 +637,7 @@ impl NodeConfig {
     /// receives an empty list and opens no listener.
     pub fn with_gateway(mut self, gateway: bool) -> Self {
         self.gateway = gateway;
+        self.gateway_starter = gateway.then_some(Node::start_gateway);
         self
     }
 
@@ -555,6 +648,10 @@ impl NodeConfig {
     /// request with status 2. The choice is persisted, see [NodeConfig::router].
     pub fn with_router(mut self, router: bool) -> Self {
         self.router = router;
+        #[cfg(feature = "router")]
+        if router {
+            self.router_enabler = Some(enable_router_on_session);
+        }
         self
     }
 }
@@ -606,17 +703,25 @@ impl fmt::Debug for WeakNode {
 struct Join {
     /// Every control endpoint of the network, the one that answered last first.
     endpoints: Mutex<Vec<ControlEndpoint>>,
+    /// Canonical ordered endpoints (`canonical[0]` is the primary endpoint),
+    /// preserved across `promote()` calls so relative backup order does not
+    /// drift when a third or later backup answers.
+    canonical: Mutex<Vec<ControlEndpoint>>,
     token: Option<JoinToken>,
 }
 
 impl Join {
     /// Replaces the list with the one the control plane sent, in its order.
     ///
-    /// The endpoint that answered last stays first when the new list still has
-    /// it, so a reconnect does not go back to an address that is not answering.
+    /// The server's list becomes the canonical order (first entry is primary).
+    /// The endpoint that answered last stays first in `endpoints` when the new
+    /// list still has it, so a reconnect does not immediately stall on an
+    /// address that is not answering.
     fn replace(&self, list: Vec<ControlEndpoint>) {
         let mut endpoints = lock(&self.endpoints);
+        let mut canonical = lock(&self.canonical);
         let answered = endpoints.first().cloned();
+        *canonical = list.clone();
         let mut list = list;
         if let Some(position) = answered.and_then(|at| list.iter().position(|e| *e == at)) {
             list[..=position].rotate_right(1);
@@ -624,16 +729,33 @@ impl Join {
         *endpoints = list;
     }
 
-    /// Records the endpoint a registration went through as the first to try.
+    /// Records the endpoint a registration went through as the first to try
+    /// without changing canonical order.
     fn promote(&self, endpoint: &ControlEndpoint) {
         let mut endpoints = lock(&self.endpoints);
         if let Some(position) = endpoints.iter().position(|known| known == endpoint) {
             endpoints[..=position].rotate_right(1);
         }
     }
+
+    fn primary(&self) -> Option<ControlEndpoint> {
+        lock(&self.canonical).first().cloned()
+    }
+
+    /// Returns the canonical endpoint order (`primary` first) alongside the
+    /// currently preferred backup endpoint when the node last answered on a
+    /// non-primary endpoint.
+    fn canonical_and_preferred(&self) -> (Vec<ControlEndpoint>, Option<ControlEndpoint>) {
+        let endpoints = lock(&self.endpoints);
+        let canonical = lock(&self.canonical).clone();
+        let active = endpoints.first().cloned();
+        let preferred = active.filter(|ep| Some(ep) != canonical.first());
+        (canonical, preferred)
+    }
 }
 
 struct Inner {
+    replicas: Mutex<Replicas>,
     identity: Arc<Identity>,
     location: StateLocation,
     join: Join,
@@ -641,8 +763,34 @@ struct Inner {
     /// path layer so a rotation reaches all three.
     server_keys: Arc<ServerKeyTrust>,
     requested_name: Option<NodeName>,
+    hostname: Option<String>,
     /// True when this node serves routed requests.
     router: AtomicBool,
+    #[cfg(feature = "daemon")]
+    router_ranges: Option<Arc<[latchet_proto::ip::Ipv4Cidr]>>,
+    /// Hook that installs router-serving handlers on the session layer.
+    #[cfg(feature = "router")]
+    router_enabler: Option<RouterEnabler>,
+    /// True when this node offers to host peer relays (daemon-only; SDKs default to false).
+    #[cfg(feature = "daemon")]
+    peer_relay_offer_host: AtomicBool,
+    /// False on the current control connection if the server returned `unknown_method` on `set_peer_relay`.
+    peer_relay_server_supported: AtomicBool,
+    /// True when `set_services` needs to be sent by `publish_loop`.
+    services_dirty: AtomicBool,
+    /// True when `set_peer_relay` needs to be sent by `publish_loop`.
+    peer_relay_dirty: AtomicBool,
+    /// True when `report_paths` should be checked and sent by `publish_loop`.
+    paths_report_dirty: AtomicBool,
+    /// True when `publish_loop` should forget its last sent `report_paths` snapshot (reconnect).
+    paths_report_reset: AtomicBool,
+    /// Shared queue of pending `peer_relay_wake` requests from `PathLayer` (wakes `dirty_services`).
+    peer_relay_wakes: Arc<Mutex<Vec<(NodeId, NodeId, latchet_proto::relay::Nonce)>>>,
+    /// Optional daemon peer-relay host hook installed before or after `start_network`.
+    #[cfg(feature = "daemon")]
+    peer_relay_host: RwLock<Option<Arc<dyn path::peer_relay::PeerRelayHost>>>,
+    /// Most recent `peer_relays` event received before `path` was ready.
+    last_peer_relays: Mutex<Option<latchet_proto::control::PeerRelaysEvent>>,
     /// The power mode the host set, applied again when the peer network
     /// starts after it.
     power_mode: Mutex<Option<path::PowerMode>>,
@@ -656,6 +804,8 @@ struct Inner {
     connection: watch::Sender<ConnectionState>,
     /// Key exchange group of the current control connection, for status.
     control_kx: Mutex<Option<String>>,
+    /// Bounded cache of pushed access request decision updates, ordered oldest to newest.
+    access_request_updates: Mutex<Vec<AccessRequestUpdate>>,
     registered: RwLock<Option<RegisterResult>>,
     netmap: RwLock<Option<Arc<Netmap>>>,
     applied: AtomicU64,
@@ -679,8 +829,9 @@ struct Inner {
     service_helpers: OnceLock<Arc<Services>>,
     /// Whether the packet path runs on a dedicated thread.
     data_plane_thread: bool,
-    /// The public ingress gateway, when this node was started in gateway mode.
-    gateway: RwLock<Option<Arc<Gateway>>>,
+    /// Shutdown hook for the public ingress gateway, when started in gateway mode.
+    /// Type-erased so binaries that never enable gateway mode dead-strip `Gateway`.
+    gateway_stop: RwLock<Option<Box<dyn FnOnce() + Send + Sync>>>,
     /// Outbound proxy for the control channel and the relay fallback.
     proxy: Option<Arc<ProxySettings>>,
     /// The network lock, present only when the join key pinned a network key.
@@ -694,11 +845,22 @@ struct Inner {
     /// binding can adjust it after the node started.
     shutdown_timeout_ms: AtomicU64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Advisory lock held by an embedded SDK node on its state directory until
+    /// shutdown so the CLI can distinguish a running SDK process from a stopped
+    /// daemon.
+    sdk_lock: Mutex<Option<state::SdkProcessLock>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: path::ProbeTransportMode,
 }
 
 impl Inner {
+    fn abort_tasks(&self) {
+        let tasks = std::mem::take(&mut *lock(&self.tasks));
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     fn node_id(&self) -> NodeId {
         NodeId::from_bytes(self.identity.node_key())
     }
@@ -745,6 +907,12 @@ impl Inner {
     }
 
     fn mark_services_dirty(&self) {
+        self.services_dirty.store(true, Ordering::Release);
+        let _ = self.dirty_services.try_send(());
+    }
+
+    fn mark_peer_relay_dirty(&self) {
+        self.peer_relay_dirty.store(true, Ordering::Release);
         let _ = self.dirty_services.try_send(());
     }
 
@@ -788,6 +956,9 @@ impl ServiceNode {
 }
 
 impl ServiceHost for ServiceNode {
+    fn node_handle(&self) -> Option<Node> {
+        self.node().ok()
+    }
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
         self.node()?.session()
     }
@@ -808,6 +979,7 @@ impl ServiceHost for ServiceNode {
         }
     }
 
+    #[cfg(feature = "daemon")]
     fn overlay_ip6(&self) -> Option<Ipv6Addr> {
         self.node().ok()?.status().ip6
     }
@@ -1049,7 +1221,9 @@ impl Node {
                 config.token = resolve_short_key(&config, &key).await?;
             }
         }
-        let wants_gateway = config.gateway;
+        let gateway_starter = config.gateway_starter;
+        #[cfg(feature = "router")]
+        let router_enabler = config.router_enabler;
         // Nothing is written to the state directory before the node can join:
         // a start with neither an identity nor a join key would otherwise
         // leave a new key behind every time a service manager retries it, and
@@ -1061,12 +1235,37 @@ impl Node {
                 "This node has no saved identity and no join key.",
             ));
         }
+        #[cfg(not(feature = "router"))]
+        if config.router {
+            return Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                "The router role is not enabled in this build.",
+            ));
+        }
+        let sdk_lock = match (config.daemon, &config.location) {
+            (false, StateLocation::Directory(dir)) => Some(state::lock_sdk_directory(dir)?),
+            _ => None,
+        };
         let mut preferences = state::load_preferences(&config.location)?;
         if config.router && !preferences.router {
             preferences.router = true;
             state::save_preferences(&config.location, &preferences)?;
         }
-        let wants_router = preferences.router;
+        let wants_router = {
+            #[cfg(feature = "router")]
+            {
+                if router_enabler.is_some() {
+                    preferences.router
+                } else {
+                    false
+                }
+            }
+            #[cfg(not(feature = "router"))]
+            {
+                let _ = &preferences;
+                false
+            }
+        };
         let verified_grant = config
             .token
             .as_ref()
@@ -1150,20 +1349,38 @@ impl Node {
         };
 
         let (join, pinned_server_key) = match (&config.token, &saved) {
-            (Some(token), _) => (
-                Join {
-                    endpoints: Mutex::new(token.endpoints()),
-                    token: Some(token.without_lock_material()),
-                },
-                token.server_key(),
-            ),
-            (None, Some(saved)) => (
-                Join {
-                    endpoints: Mutex::new(saved.endpoints()?),
-                    token: None,
-                },
-                saved.server_key,
-            ),
+            (Some(token), _) => {
+                let endpoints = token.endpoints();
+                (
+                    Join {
+                        endpoints: Mutex::new(endpoints.clone()),
+                        canonical: Mutex::new(endpoints),
+                        token: Some(token.without_lock_material()),
+                    },
+                    token.server_key(),
+                )
+            }
+            (None, Some(saved)) => {
+                let endpoints = saved.endpoints()?;
+                let primary = saved.primary_endpoint()?;
+                let mut canonical = Vec::with_capacity(endpoints.len());
+                if endpoints.contains(&primary) {
+                    canonical.push(primary);
+                }
+                for ep in &endpoints {
+                    if !canonical.contains(ep) {
+                        canonical.push(ep.clone());
+                    }
+                }
+                (
+                    Join {
+                        endpoints: Mutex::new(endpoints),
+                        canonical: Mutex::new(canonical),
+                        token: None,
+                    },
+                    saved.server_key,
+                )
+            }
             (None, None) => {
                 return Err(ErrorObject::new(
                     ErrorCode::JoinSecretRequired,
@@ -1185,6 +1402,19 @@ impl Node {
         // reconnect attempt.
         let proxy = proxy_settings(&config)?.map(Arc::new);
 
+        if let Some(hostname) = &config.hostname {
+            if hostname.is_empty()
+                || hostname.len() > latchet_proto::limits::MAX_HOSTNAME_LEN
+                || !hostname.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "The configured hostname must be 1 to 253 printable ASCII characters with no spaces.",
+                )
+                .with_hint("Use printable ASCII characters (0x21..=0x7e) up to 253 bytes."));
+            }
+        }
+
         let (control_events, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
@@ -1195,12 +1425,29 @@ impl Node {
 
         let node = Node {
             inner: Arc::new(Inner {
+                replicas: Mutex::default(),
                 identity,
                 location: config.location,
                 join,
                 server_keys,
                 requested_name: locked_name.or(config.name),
+                hostname: config.hostname,
                 router: AtomicBool::new(wants_router),
+                #[cfg(feature = "daemon")]
+                router_ranges: config.router_ranges.clone(),
+                #[cfg(feature = "router")]
+                router_enabler,
+                #[cfg(feature = "daemon")]
+                peer_relay_offer_host: AtomicBool::new(false),
+                peer_relay_server_supported: AtomicBool::new(true),
+                services_dirty: AtomicBool::new(false),
+                peer_relay_dirty: AtomicBool::new(false),
+                paths_report_dirty: AtomicBool::new(false),
+                paths_report_reset: AtomicBool::new(false),
+                peer_relay_wakes: Arc::new(Mutex::new(Vec::new())),
+                #[cfg(feature = "daemon")]
+                peer_relay_host: RwLock::new(None),
+                last_peer_relays: Mutex::new(None),
                 power_mode: Mutex::new(None),
                 silent,
                 cross_org_dir: config.cross_org_dir.clone(),
@@ -1213,6 +1460,7 @@ impl Node {
                 control: Mutex::new(None),
                 events,
                 control_kx: Mutex::new(None),
+                access_request_updates: Mutex::new(Vec::new()),
                 udp_drops: UdpDropCounters::default(),
                 reports,
                 services: Mutex::new(BTreeMap::new()),
@@ -1224,7 +1472,7 @@ impl Node {
                 data_plane: RwLock::new(None),
                 data_plane_thread: config.data_plane_thread,
                 service_helpers: OnceLock::new(),
-                gateway: RwLock::new(None),
+                gateway_stop: RwLock::new(None),
                 proxy,
                 session_admission: network_lock.as_ref().map(|_| Arc::default()),
                 lock: RwLock::new(network_lock),
@@ -1234,6 +1482,7 @@ impl Node {
                     config.shutdown_timeout.as_millis().min(u64::MAX as u128) as u64,
                 ),
                 tasks: Mutex::new(Vec::new()),
+                sdk_lock: Mutex::new(sdk_lock),
                 #[cfg(feature = "transport-probe")]
                 probe_transport,
             }),
@@ -1248,29 +1497,39 @@ impl Node {
         lock(&node.inner.tasks).extend(tasks);
 
         let mut refused = None;
-        match tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await {
-            Ok(Ok(())) => match node.start_network() {
-                Ok(()) => match node.start_gateway_if(wants_gateway) {
-                    Ok(()) => Ok(node),
-                    Err(error) => {
-                        let _ = node.shutdown().await;
-                        Err(error)
-                    }
-                },
-                Err(error) => {
-                    let _ = node.shutdown().await;
-                    Err(error)
-                }
-            },
-            Ok(Err(error)) => {
-                let _ = node.shutdown().await;
-                Err(error)
-            }
-            Err(_) => {
-                let _ = node.shutdown().await;
-                Err(startup_timeout_error(refused))
+        // A caller can cancel registration before it ever receives a Node.
+        // No network or gateway has started yet, only the control tasks.
+        struct Registering<'a>(&'a Inner);
+        impl Drop for Registering<'_> {
+            fn drop(&mut self) {
+                self.0.abort_tasks();
+                *lock(&self.0.sdk_lock) = None;
             }
         }
+        let registering = Registering(&node.inner);
+        let ready = tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await;
+        std::mem::forget(registering);
+        let result = match ready {
+            Ok(registered) => registered
+                .and_then(|()| node.start_network())
+                .and_then(|()| gateway_starter.map_or(Ok(()), |start| start(&node))),
+            Err(_) => {
+                let endpoints = lock(&node.inner.join.endpoints).clone();
+                let outbound_proxy = node.inner.proxy.as_ref().and_then(|proxy| {
+                    let hits_proxy = endpoints.iter().any(|endpoint| {
+                        crate::proxy::TargetAddr::new(endpoint.host().to_owned(), endpoint.port())
+                            .is_ok_and(|target| proxy.uses_proxy_for(&target))
+                    });
+                    hits_proxy.then(|| proxy.proxy().to_string())
+                });
+                Err(startup_timeout_error(refused, outbound_proxy.as_deref()))
+            }
+        };
+        if let Err(error) = result {
+            let _ = node.shutdown().await;
+            return Err(error);
+        }
+        Ok(node)
     }
 
     /// The node's own key.
@@ -1287,9 +1546,11 @@ impl Node {
 
     /// The network this node joined, once registered.
     pub fn network(&self) -> Option<Network> {
-        read(&self.inner.registered)
-            .as_ref()
-            .map(|result| result.network.clone())
+        self.netmap().map(|map| map.network.clone()).or_else(|| {
+            read(&self.inner.registered)
+                .as_ref()
+                .map(|result| result.network.clone())
+        })
     }
 
     /// The network map in force, if one has been applied.
@@ -1318,10 +1579,7 @@ impl Node {
                 "This node has no network map yet.",
             )
         })?;
-        let candidates = match lock.as_ref() {
-            Some(lock) => target.candidates_with_names(&map, |peer| lock.dial_name(peer.key)),
-            None => target.candidates(&map),
-        }?;
+        let (candidates, _) = target.candidates_with_names(&map, lock.as_ref())?;
         drop(lock);
         Ok(self.pick_candidate(&map, &candidates))
     }
@@ -1346,8 +1604,10 @@ impl Node {
                 !unpaused,
                 match path.as_ref().map(|info| &info.kind) {
                     Some(PathKind::Direct) => 0u8,
-                    Some(_) => 1,
-                    None => 2,
+                    Some(PathKind::PeerRelay(_)) => 1,
+                    Some(PathKind::PeerRelayChained(_)) => 2,
+                    Some(_) => 3,
+                    None => 4,
                 },
                 path.and_then(|info| info.rtt_ms).unwrap_or(u32::MAX),
             )
@@ -1365,8 +1625,13 @@ impl Node {
         let registered = read(&self.inner.registered).clone();
         let map = self.netmap();
         let ip6 = map.as_ref().map(|map| map.self_node.ip6);
+        let network = map
+            .as_ref()
+            .map(|map| map.network.clone())
+            .or_else(|| registered.as_ref().map(|result| result.network.clone()));
         let session = read(&self.inner.network).clone();
         let peers = map
+            .as_ref()
             .map(|map| {
                 map.peers
                     .iter()
@@ -1388,7 +1653,7 @@ impl Node {
             node_id: self.inner.node_id(),
             name: registered.as_ref().map(|result| result.name.clone()),
             ip6,
-            network: registered.as_ref().map(|result| result.network.clone()),
+            network,
             map_version: self.map_version(),
             control_kx: lock(&self.inner.control_kx).clone(),
             notice: registered.as_ref().and_then(RegisterResult::display_notice),
@@ -1427,7 +1692,7 @@ impl Node {
     pub fn set_power_mode(&self, mode: path::PowerMode) {
         let silent = mode == path::PowerMode::Silent;
         *lock(&self.inner.power_mode) = Some(mode);
-        self.inner.silent.send_if_modified(|current| {
+        let changed = self.inner.silent.send_if_modified(|current| {
             if *current == silent {
                 false
             } else {
@@ -1435,6 +1700,9 @@ impl Node {
                 true
             }
         });
+        if changed && !silent {
+            let _ = self.inner.dirty_services.try_send(());
+        }
         self.apply_power_mode(mode);
     }
 
@@ -1497,6 +1765,80 @@ impl Node {
             .map(|path| path.multihop_stats())
     }
 
+    /// Installs the daemon-only peer-relay host hook on this node.
+    #[cfg(feature = "daemon")]
+    pub fn install_peer_relay_host(&self, host: Arc<dyn path::peer_relay::PeerRelayHost>) {
+        *write(&self.inner.peer_relay_host) = Some(host.clone());
+        if let Some(path) = read(&self.inner.path).as_ref() {
+            path.install_peer_relay_host(host);
+        }
+    }
+
+    /// Builds and installs a daemon-only peer-relay host using this node's Ed25519
+    /// identity without exposing the raw seed outside the constructor closure.
+    #[cfg(feature = "daemon")]
+    pub fn install_peer_relay_host_with<F>(&self, build: F)
+    where
+        F: FnOnce(NodeId, &[u8; 32]) -> Arc<dyn path::peer_relay::PeerRelayHost>,
+    {
+        let host = build(self.inner.node_id(), &self.inner.identity.to_seed());
+        self.install_peer_relay_host(host);
+    }
+
+    /// True unless the current control connection returned `unknown_method` on `set_peer_relay`.
+    pub fn peer_relay_server_supported(&self) -> bool {
+        self.inner
+            .peer_relay_server_supported
+            .load(Ordering::Acquire)
+    }
+
+    /// Sets whether this node offers to host peer relays for other nodes in the network.
+    ///
+    /// Defaults to `false` (SDK/client-only). The CLI daemon enables it unless opted out locally.
+    /// Turning this off immediately clears all hosted peer-relay sessions (`<= 1 s`).
+    #[cfg(feature = "daemon")]
+    pub fn set_peer_relay_offer_host(&self, offer_host: bool) {
+        self.inner
+            .peer_relay_offer_host
+            .store(offer_host, Ordering::Release);
+        if !offer_host {
+            if let Some(path) = read(&self.inner.path).as_ref() {
+                path.clear_peer_relay_host_sessions();
+            }
+        }
+        self.inner.mark_peer_relay_dirty();
+    }
+
+    /// True when local configuration allows offering to host peer relays.
+    #[cfg(feature = "daemon")]
+    pub fn peer_relay_offer_host(&self) -> bool {
+        self.inner.peer_relay_offer_host.load(Ordering::Acquire)
+    }
+
+    /// Latest `host_allowed` value received from the control plane.
+    #[cfg(feature = "daemon")]
+    pub fn peer_relay_host_allowed(&self) -> bool {
+        read(&self.inner.path)
+            .as_ref()
+            .is_some_and(|path| path.peer_relay_host_allowed())
+    }
+
+    /// True once at least one `peer_relays` event has been applied on the current connection.
+    #[cfg(feature = "daemon")]
+    pub fn peer_relay_event_received(&self) -> bool {
+        read(&self.inner.path)
+            .as_ref()
+            .is_some_and(|path| path.peer_relay_event_received())
+    }
+
+    /// Aggregate statistics from the installed daemon peer-relay host, or `None` for client-only nodes.
+    #[cfg(feature = "daemon")]
+    pub fn peer_relay_host_stats(&self) -> Option<path::peer_relay::PeerRelayHostStats> {
+        read(&self.inner.path)
+            .as_ref()
+            .and_then(|path| path.peer_relay_host_stats())
+    }
+
     /// On-demand QUIC path statistics for a peer connection, enabled only in probe builds.
     #[doc(hidden)]
     #[cfg(feature = "transport-probe")]
@@ -1550,20 +1892,13 @@ impl Node {
     /// no-op, so an embedding application can enable the mode from either the
     /// configuration or an explicit call.
     pub fn start_gateway(&self) -> Result<(), ErrorObject> {
-        let mut slot = write(&self.inner.gateway);
+        let mut slot = write(&self.inner.gateway_stop);
         if slot.is_some() {
             return Ok(());
         }
-        *slot = Some(Gateway::start(self.downgrade())?);
+        let gateway = Gateway::start(self.downgrade())?;
+        *slot = Some(Box::new(move || gateway.shutdown()));
         Ok(())
-    }
-
-    fn start_gateway_if(&self, want: bool) -> Result<(), ErrorObject> {
-        if want {
-            self.start_gateway()
-        } else {
-            Ok(())
-        }
     }
 
     /// Starts the path layer and the session layer on top of it.
@@ -1614,10 +1949,21 @@ impl Node {
         *write(&self.inner.path) = Some(path.clone());
         *write(&self.inner.path_shutdown) = Some(shutdown);
         *write(&self.inner.data_plane) = plane.clone();
+        path.set_peer_relay_wake_sink(
+            self.inner.peer_relay_wakes.clone(),
+            self.inner.dirty_services.clone(),
+        );
+        #[cfg(feature = "daemon")]
+        if let Some(host) = read(&self.inner.peer_relay_host).clone() {
+            path.install_peer_relay_host(host);
+        }
         // Applying the map registers every visible peer with the QUIC facing
         // socket and loads the relay ticket, so it happens before the session
         // layer can accept anything.
         self.add_netmap_sink(Arc::new(PathSink { path: path.clone() }));
+        if let Some(ev) = lock(&self.inner.last_peer_relays).take() {
+            path.on_peer_relays_event(ev);
+        }
         self.attach_socket(path.socket())?;
         // The cross-organization gate of a connector: load the directory once,
         // install it on the session layer, and keep re-reading it so new
@@ -1675,9 +2021,10 @@ impl Node {
             let session_stats = Arc::downgrade(&session);
             path.set_quic_stats_query(Arc::new(move |peer| {
                 let session = session_stats.upgrade()?;
-                let (rtt, lost_packets, acks_rx) = session.peer_quic_stats(peer)?;
+                let (rtt, sent_packets, lost_packets, acks_rx) = session.peer_quic_stats(peer)?;
                 Some(path::multihop::PeerQuicStats {
                     rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
+                    sent_packets,
                     lost_packets,
                     acks_rx,
                 })
@@ -1688,17 +2035,18 @@ impl Node {
             self.apply_power_mode(mode);
         }
         // A connector must start refusing requests before it serves routes.
+        #[cfg(feature = "router")]
         if self.inner.router.load(Ordering::Acquire) {
-            if let Some(session) = read(&self.inner.network).clone() {
-                session.set_router(true);
+            if let Some(enable) = self.inner.router_enabler {
+                if let Some(session) = read(&self.inner.network).clone() {
+                    #[cfg(feature = "daemon")]
+                    if let Some(ranges) = &self.inner.router_ranges {
+                        session.restrict_router(ranges.clone());
+                    }
+                    enable(&session);
+                }
             }
         }
-        // The service helpers need the session layer for forwarding and a weak
-        // view of this node for the published port list and target resolution.
-        let services = Arc::new(Services::new(Arc::new(ServiceNode {
-            inner: Arc::downgrade(&self.inner),
-        })));
-        let _ = self.inner.service_helpers.set(services);
         self.spawn_endpoint_publisher(path);
         Ok(())
     }
@@ -1734,8 +2082,10 @@ impl Node {
                         if changed.is_err() {
                             return;
                         }
+                        // A primary probe can replace a registered connection directly.
+                        published = None;
+                        inner.paths_report_reset.store(true, Ordering::Release);
                         if !states.borrow_and_update().is_registered() {
-                            published = None;
                             continue;
                         }
                     }
@@ -1755,31 +2105,29 @@ impl Node {
                 if let Some(lock) = write(&inner.lock).as_mut() {
                     lock.warn_if_policy_expiring(unix_now());
                 }
-                let snapshot = (path.candidates().await, path.home_relay());
-                if published.as_ref() != Some(&snapshot) {
-                    if let Some(handle) = inner.control_handle() {
-                        match handle
-                            .set_endpoints(snapshot.0.clone(), snapshot.1.clone())
-                            .await
-                        {
-                            Ok(()) => {
-                                debug!(
-                                    candidates = snapshot.0.len(),
-                                    home_relay = ?snapshot.1,
-                                    "published the candidates and home relay"
-                                );
-                                published = Some(snapshot);
-                            }
-                            // The next tick retries; the server rate limits this
-                            // method to one call every two seconds.
-                            Err(error) if error.code == ErrorCode::RateLimited => {
-                                debug!("publishing the candidates was rate limited; retrying");
-                            }
-                            Err(error) => debug!(%error, "publishing the candidates failed"),
-                        }
+                let candidates = path.candidates().await;
+                let home = path.home_relay();
+                let snapshot = (candidates.clone(), home.clone());
+                report_path_changes(&inner, &path, &mut paths);
+                if inner.peer_relay_server_supported.load(Ordering::Acquire) {
+                    inner.paths_report_dirty.store(true, Ordering::Release);
+                    let _ = inner.dirty_services.try_send(());
+                }
+                if published.as_ref() == Some(&snapshot) {
+                    continue;
+                }
+                let Some(handle) = inner.control_handle() else {
+                    continue;
+                };
+                match handle.set_endpoints(candidates, home).await {
+                    Ok(()) => published = Some(snapshot),
+                    Err(error) if error.code == ErrorCode::RateLimited => {
+                        debug!("publishing the candidates was rate limited; retrying");
+                    }
+                    Err(error) => {
+                        debug!(%error, "publishing the candidates failed");
                     }
                 }
-                report_path_changes(&inner, &path, &mut paths);
             }
         });
         lock(&self.inner.tasks).push(task);
@@ -1872,8 +2220,20 @@ impl Node {
     /// The call returns once the control plane acknowledged the publication, so a
     /// peer that dials immediately afterwards does not race the network map.
     pub async fn listen_tcp(&self, port: u16) -> Result<TcpListener, ErrorObject> {
+        self.publish_listener(port, None).await
+    }
+
+    async fn publish_listener(
+        &self,
+        port: u16,
+        backend: Option<crate::services::LocalTarget>,
+    ) -> Result<TcpListener, ErrorObject> {
         let session = self.session()?;
-        let listener = session.listen_tcp(port).map_err(session_error)?;
+        let listener = match backend {
+            Some(target) => session.listen_backend(port, target),
+            None => session.listen_tcp(port),
+        }
+        .map_err(session_error)?;
         // The publication follows the listener; a listener that could not be
         // registered never shows up in the map.
         self.publish_service(Proto::Tcp, port);
@@ -1915,6 +2275,14 @@ impl Node {
     pub async fn dial_tcp(&self, peer: NodeId, port: u16) -> Result<TcpStream, ErrorObject> {
         let session = self.session()?;
         session.dial_tcp(peer, port).await.map_err(session_error)
+    }
+
+    /// Opens a single replica stream. The caller owns the failover budget.
+    pub async fn dial_replica(&self, peer: NodeId, port: u16) -> Result<TcpStream, ErrorObject> {
+        self.session()?
+            .dial_replica(peer, port)
+            .await
+            .map_err(session_error)
     }
 
     /// Opens a TCP connection to an external target through a router node.
@@ -1981,6 +2349,7 @@ impl Node {
     }
 
     /// Sends one unprivileged ICMPv4 echo to an external target through a router node.
+    #[cfg(feature = "daemon")]
     pub async fn icmp_echo_via(
         &self,
         router: impl Into<Target>,
@@ -1993,6 +2362,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn icmp_echo_via_target(
         &self,
@@ -2017,6 +2387,7 @@ impl Node {
     }
 
     /// Sends one routed ICMP echo or TTL-limited traceroute probe through `router`.
+    #[cfg(feature = "daemon")]
     pub async fn icmp_probe_via(
         &self,
         router: impl Into<Target>,
@@ -2030,6 +2401,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn icmp_probe_via_target(
         &self,
@@ -2153,6 +2525,7 @@ impl Node {
     /// The local switch and the saved choice do not depend on the control
     /// plane: when it cannot be reached the call still succeeds, and the node
     /// tells it at its next registration.
+    #[cfg(feature = "router")]
     pub fn set_router(&self, enabled: bool) -> Result<(), ErrorObject> {
         self.inner.router.store(enabled, Ordering::Release);
         if let Some(session) = read(&self.inner.network).clone() {
@@ -2166,14 +2539,22 @@ impl Node {
         Ok(())
     }
 
-    /// The local service helpers of this node, once its peer network is running.
+    /// The local service helpers of this node, created lazily once its peer network is running.
     fn services(&self) -> Result<Arc<Services>, ErrorObject> {
-        self.inner.service_helpers.get().cloned().ok_or_else(|| {
-            ErrorObject::new(
+        if let Some(services) = self.inner.service_helpers.get() {
+            return Ok(Arc::clone(services));
+        }
+        if read(&self.inner.network).is_none() {
+            return Err(ErrorObject::new(
                 ErrorCode::Internal,
                 "The node's peer network is not running.",
-            )
-        })
+            ));
+        }
+        Ok(Arc::clone(self.inner.service_helpers.get_or_init(|| {
+            Arc::new(Services::new(Arc::new(ServiceNode {
+                inner: Arc::downgrade(&self.inner),
+            })))
+        })))
     }
 
     /// Publishes an overlay port and forwards every connection to a local service.
@@ -2186,8 +2567,19 @@ impl Node {
         port: u16,
         local: impl Into<String>,
     ) -> Result<crate::services::ExposeHandle, ErrorObject> {
-        self.expose_tcp_with_options_inner(port, local.into(), ExposeOptions::default())
-            .await
+        self.expose_tcp_inner(port, local.into()).await
+    }
+
+    #[inline(never)]
+    async fn expose_tcp_inner(
+        &self,
+        port: u16,
+        local: String,
+    ) -> Result<crate::services::ExposeHandle, ErrorObject> {
+        let local = crate::services::parse_target(&local, "The local service address")?;
+        let services = self.services()?;
+        let listener = self.publish_listener(port, Some(local.clone())).await?;
+        Ok(services.expose_tcp(listener, port, local))
     }
 
     /// Same as [Node::expose_tcp], with explicit options.
@@ -2195,6 +2587,7 @@ impl Node {
     /// The options change what the helper writes to the local service before the
     /// forwarded bytes; see [ExposeOptions]. Everything else, including
     /// publication and whois, is identical to [Node::expose_tcp].
+    #[cfg(feature = "daemon")]
     pub async fn expose_tcp_with_options(
         &self,
         port: u16,
@@ -2205,6 +2598,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn expose_tcp_with_options_inner(
         &self,
@@ -2214,7 +2608,7 @@ impl Node {
     ) -> Result<crate::services::ExposeHandle, ErrorObject> {
         let local = crate::services::parse_target(&local, "The local service address")?;
         let services = self.services()?;
-        let listener = self.listen_tcp(port).await?;
+        let listener = self.publish_listener(port, Some(local.clone())).await?;
         Ok(services.expose_tcp_options(listener, port, local, options))
     }
 
@@ -2241,8 +2635,8 @@ impl Node {
         port: u16,
     ) -> Result<crate::services::ForwardHandle, ErrorObject> {
         let listen = crate::services::parse_endpoint(&listen, "The local listen address")?;
-        let peer = self.resolve(&target)?;
-        self.services()?.forward_tcp(listen, peer, port).await
+        self.resolve(&target)?;
+        self.services()?.forward_tcp(listen, target, port).await
     }
 
     /// Listens on a local address and forwards every connection through a router
@@ -2250,6 +2644,7 @@ impl Node {
     ///
     /// The router and the target are resolved once here, so a typo fails at
     /// start-up; the router still runs its own route checks on every connection.
+    #[cfg(feature = "daemon")]
     pub async fn forward_tcp_via(
         &self,
         listen: impl Into<String>,
@@ -2261,6 +2656,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn forward_tcp_via_inner(
         &self,
@@ -2284,6 +2680,7 @@ impl Node {
     /// instead of on the first connection. Dropping the handle stops the
     /// listener and removes the socket file; on a platform without Unix sockets
     /// the call fails with the unsupported error and nothing is created.
+    #[cfg(feature = "daemon")]
     pub async fn forward_unix(
         &self,
         path: impl Into<std::path::PathBuf>,
@@ -2294,6 +2691,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn forward_unix_inner(
         &self,
@@ -2301,8 +2699,8 @@ impl Node {
         target: Target,
         port: u16,
     ) -> Result<crate::services::UnixForwardHandle, ErrorObject> {
-        let peer = self.resolve(&target)?;
-        self.services()?.forward_unix(path, peer, port).await
+        self.resolve(&target)?;
+        self.services()?.forward_unix(path, target, port).await
     }
 
     /// Starts the loopback HTTP CONNECT and SOCKS5 proxy for network services.
@@ -2316,6 +2714,7 @@ impl Node {
 
     /// Starts the token protected proxy on a chosen port and token; see
     /// [`crate::services::Services::proxy_with`].
+    #[cfg(feature = "daemon")]
     pub async fn proxy_with(
         &self,
         port: u16,
@@ -2330,6 +2729,7 @@ impl Node {
     /// `addr` must be a loopback address. The host decides which destinations
     /// the proxy may reach and which documents its port serves; see
     /// [crate::local_proxy]. Dropping the value stops the proxy.
+    #[cfg(feature = "daemon")]
     pub async fn local_proxy(
         &self,
         addr: SocketAddr,
@@ -2445,6 +2845,38 @@ impl Node {
         Ok(result.token)
     }
 
+    /// Submits an access request to the control plane for administrator review.
+    pub async fn request_access(
+        &self,
+        params: RequestAccessParams,
+    ) -> Result<RequestAccessResult, ErrorObject> {
+        params.validate()?;
+        let handle = self.inner.control_handle().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "The control client is not running.",
+            )
+        })?;
+        handle.request_access(params).await
+    }
+
+    /// Queries this node's own access requests from the control plane.
+    pub async fn list_access_requests(&self) -> Result<ListAccessRequestsResult, ErrorObject> {
+        let handle = self.inner.control_handle().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "The control client is not running.",
+            )
+        })?;
+        handle.list_access_requests().await
+    }
+
+    /// Returns the bounded local cache of pushed access request updates (newest first).
+    pub fn cached_access_request_updates(&self) -> Vec<AccessRequestUpdate> {
+        let updates = lock(&self.inner.access_request_updates);
+        updates.iter().rev().cloned().collect()
+    }
+
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
         read(&self.inner.network).clone().ok_or_else(|| {
             ErrorObject::new(
@@ -2487,6 +2919,13 @@ impl Node {
     /// True once the node has finished stopping.
     pub fn is_closed(&self) -> bool {
         self.inner.stop_gate.finished()
+    }
+
+    pub(crate) async fn stopped(&self) {
+        let mut states = self.inner.connection.subscribe();
+        let _ = states
+            .wait_for(|s| matches!(s, ConnectionState::Stopped))
+            .await;
     }
 
     /// Logs out of the control plane and stops the node.
@@ -2597,10 +3036,7 @@ impl Node {
         // clients again. The session has drained and the control connection
         // has shut down above, so these loops have no work left that matters
         // after the stop.
-        let tasks: Vec<JoinHandle<()>> = lock(&self.inner.tasks).drain(..).collect();
-        for task in tasks {
-            task.abort();
-        }
+        self.inner.abort_tasks();
         let path_shutdown = read(&self.inner.path_shutdown).clone();
         if let Some(shutdown) = path_shutdown.as_ref() {
             shutdown.send_replace(true);
@@ -2616,10 +3052,12 @@ impl Node {
         *write(&self.inner.data_plane) = None;
         // The public listeners must not outlive the node that owns them: a
         // stopped gateway would keep forwarding into a closed session.
-        if let Some(gateway) = write(&self.inner.gateway).take() {
-            gateway.shutdown();
+        let stop_gateway = write(&self.inner.gateway_stop).take();
+        if let Some(stop_gateway) = stop_gateway {
+            stop_gateway();
         }
         self.inner.connection.send_replace(ConnectionState::Stopped);
+        *lock(&self.inner.sdk_lock) = None;
         if logout {
             logout_result
         } else {
@@ -2668,7 +3106,7 @@ impl Node {
 /// A refusal the control plane reported says more than the deadline: a
 /// registration refused for the rate of its source address needs waiting, not
 /// a check of the join key or the network.
-fn startup_timeout_error(last: Option<ErrorCode>) -> ErrorObject {
+fn startup_timeout_error(last: Option<ErrorCode>, outbound_proxy: Option<&str>) -> ErrorObject {
     if last == Some(ErrorCode::RateLimited) {
         return ErrorObject::new(
             ErrorCode::RateLimited,
@@ -2678,6 +3116,18 @@ fn startup_timeout_error(last: Option<ErrorCode>) -> ErrorObject {
             ),
         )
         .with_hint("Wait a minute and start the node again.");
+    }
+    if let Some(proxy) = outbound_proxy {
+        return ErrorObject::new(
+            ErrorCode::Timeout,
+            format!(
+                "The node did not register within {} seconds while using outbound proxy {proxy}.",
+                STARTUP_TIMEOUT.as_secs()
+            ),
+        )
+        .with_hint(format!(
+            "Check that outbound proxy {proxy} is reachable and tunnels TLS without decrypting it (check LATCHET_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY), and that the control endpoint is reachable and the join key has not expired, then start the node again."
+        ));
     }
     ErrorObject::new(
         ErrorCode::Timeout,
@@ -2764,6 +3214,30 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
             }
             ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(&inner, key),
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
+            ControlEvent::AccessRequestUpdate(update) => {
+                let update = *update;
+                {
+                    let mut cache = lock(&inner.access_request_updates);
+                    cache.retain(|existing| existing.id != update.id);
+                    if cache.len() >= latchet_proto::limits::MAX_CACHED_ACCESS_REQUEST_UPDATES {
+                        cache.remove(0);
+                    }
+                    cache.push(update.clone());
+                }
+                inner.emit(NodeEvent::AccessRequestUpdate(update));
+            }
+            ControlEvent::PeerRelays(event) => {
+                if let Some(path) = read(&inner.path).as_ref() {
+                    path.on_peer_relays_event(*event);
+                } else {
+                    *lock(&inner.last_peer_relays) = Some(*event);
+                }
+            }
+            ControlEvent::PeerRelayPunch(event) => {
+                if let Some(path) = read(&inner.path).as_ref() {
+                    path.on_peer_relay_punch_event(*event);
+                }
+            }
         }
     }
 }
@@ -2829,11 +3303,13 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
     if let Some(list) = result.control_endpoint_list() {
         inner.join.replace(list);
     }
-    let mut state = NodeState::from_registration(
+    let primary = inner.join.primary();
+    let mut state = NodeState::from_registration_with_primary(
         inner.node_id(),
         inner.server_keys.pinned(),
         result,
         &lock(&inner.join.endpoints),
+        primary.as_ref(),
     );
     // Only the first registration of a new identity asks for a name, and a
     // network that is not locked may hand out another one when it is taken.
@@ -2859,6 +3335,13 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
     // Republish the ports this node listens on: the list may have changed while
     // the control connection was down.
     inner.mark_services_dirty();
+    inner
+        .peer_relay_server_supported
+        .store(true, Ordering::Release);
+    if let Some(path) = read(&inner.path).as_ref() {
+        path.on_peer_relay_control_reconnected();
+    }
+    inner.mark_peer_relay_dirty();
     Ok(())
 }
 
@@ -2940,6 +3423,33 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     for sink in sinks {
         sink.apply_netmap(&map);
     }
+    // Keep cached registration metadata and saved node state in sync when a
+    // network-wide setting such as the domain suffix changes while online.
+    let updated_registration = {
+        let mut guard = write(&inner.registered);
+        if let Some(registered) = guard.as_mut() {
+            if registered.network != map.network {
+                registered.network = map.network.clone();
+                Some(registered.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(registered) = updated_registration {
+        let mut state = NodeState::from_registration(
+            inner.node_id(),
+            inner.server_keys.pinned(),
+            &registered,
+            &lock(&inner.join.endpoints),
+        );
+        state.lock_required = inner.session_admission.is_some();
+        if let Err(error) = state::save(&inner.location, &state) {
+            warn!(%error, "the updated network suffix could not be saved");
+        }
+    }
     *write(&inner.netmap) = Some(map);
     inner.applied.store(version, Ordering::Release);
     if let Some((lock, admission)) = network_lock
@@ -3002,11 +3512,14 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
             }
         };
         {
-            // The endpoint that answered last goes first, whether the node
-            // holds its join key or only its saved state.
-            let mut endpoints = lock(&inner.join.endpoints).clone();
-            config.endpoint = endpoints.remove(0);
-            config.additional_endpoints = endpoints;
+            // Canonical order puts the primary first; if the node previously
+            // failed over to a backup, pass that backup as the initial sticky
+            // preference so a restart does not stall on an unreachable primary
+            // while still probing the primary periodically.
+            let (mut canonical, preferred) = inner.join.canonical_and_preferred();
+            config.endpoint = canonical.remove(0);
+            config.additional_endpoints = canonical;
+            config.preferred_endpoint = preferred;
         }
         // The node's trust state is shared with the client: pinning the announced
         // next key must be visible to the path layer at once.
@@ -3023,6 +3536,9 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
         }
         if let Some(name) = &inner.requested_name {
             config = config.with_name(name.clone());
+        }
+        if let Some(hostname) = &inner.hostname {
+            config.hostname = hostname.clone();
         }
 
         let (handle, task) = ControlClient::new(config).start(events.clone());
@@ -3078,48 +3594,151 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
     }
 }
 
-/// Publishes the ports this node listens on, coalescing bursts of changes.
+/// Publishes the ports this node listens on, peer-relay capability declarations,
+/// verified direct-path reports, and on-demand peer-relay NAT punch / wake requests,
+/// coalescing bursts of changes.
 async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
+    use latchet_proto::control::Method;
     let mut silent = inner.silent.subscribe();
+    let mut reported_paths: Option<(Vec<latchet_proto::control::DirectPeerPath>, bool)> = None;
+    let mut last_paths_report = std::time::Instant::now() - Duration::from_secs(10);
     while dirty.recv().await.is_some() {
-        if inner.is_stopped() {
-            return;
+        // A listener or capability set often changes in bursts; one request per burst
+        // stays inside the protocol's rate limit. Skip the delay when a wake is queued.
+        if lock(&inner.peer_relay_wakes).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        if *silent.borrow_and_update() {
-            while *silent.borrow_and_update() {
-                if silent.changed().await.is_err() || inner.is_stopped() {
-                    return;
-                }
-            }
-        }
-        // A listener set often changes in bursts; one request per burst is
-        // enough and stays inside the protocol's rate limit.
-        tokio::time::sleep(Duration::from_millis(20)).await;
         while dirty.try_recv().is_ok() {}
-        if *silent.borrow_and_update() {
+        if inner.is_stopped() || *silent.borrow_and_update() {
             continue;
         }
-        let mut attempts = 0u32;
-        loop {
-            let Some(handle) = inner.control_handle() else {
-                break;
-            };
-            match handle
-                .set_services(inner.services_snapshot(), inner.offers_snapshot())
-                .await
-            {
-                Ok(()) => break,
-                Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
-                    attempts += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(error) => {
-                    debug!(%error, "publishing the services failed");
+        let (batch, mut pending_paths) =
+            collect_publish_batch(&inner, &mut reported_paths, last_paths_report);
+        for (method, raw, wake_peer) in batch {
+            let mut attempts = 0u32;
+            loop {
+                if inner.is_stopped()
+                    || (method != Method::SetServices
+                        && !inner.peer_relay_server_supported.load(Ordering::Acquire))
+                {
                     break;
+                }
+                let Some(handle) = inner.control_handle() else {
+                    break;
+                };
+                match handle.request_raw(method, raw.clone()).await {
+                    Ok(_) => {
+                        if method == Method::ReportPaths {
+                            reported_paths = pending_paths.take();
+                            last_paths_report = std::time::Instant::now();
+                        }
+                        break;
+                    }
+                    Err(error)
+                        if method != Method::SetServices
+                            && error.code == ErrorCode::UnknownMethod =>
+                    {
+                        inner
+                            .peer_relay_server_supported
+                            .store(false, Ordering::Release);
+                        if let Some(path) = read(&inner.path).as_ref() {
+                            path.on_peer_relay_server_unsupported();
+                        }
+                        break;
+                    }
+                    Err(error) if wake_peer.is_some() && error.code == ErrorCode::Unsupported => {
+                        if let (Some(peer), Some(path)) = (wake_peer, read(&inner.path).as_ref()) {
+                            path.on_peer_relay_peer_unsupported(peer);
+                        }
+                        break;
+                    }
+                    Err(error)
+                        if method == Method::ReportPaths
+                            && error.code == ErrorCode::RateLimited =>
+                    {
+                        last_paths_report = std::time::Instant::now();
+                        break;
+                    }
+                    Err(error)
+                        if wake_peer.is_none()
+                            && error.code == ErrorCode::RateLimited
+                            && attempts < 2 =>
+                    {
+                        attempts += 1;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Err(error) => {
+                        debug!(%error, "publish control request failed");
+                        break;
+                    }
                 }
             }
         }
     }
+}
+
+type PathsReportSnapshot = (Vec<latchet_proto::control::DirectPeerPath>, bool);
+type PublishBatch = Vec<(
+    latchet_proto::control::Method,
+    Box<serde_json::value::RawValue>,
+    Option<NodeId>,
+)>;
+
+#[inline(never)]
+fn collect_publish_batch(
+    inner: &Inner,
+    reported_paths: &mut Option<PathsReportSnapshot>,
+    last_paths_report: std::time::Instant,
+) -> (PublishBatch, Option<PathsReportSnapshot>) {
+    use latchet_proto::control::{Method, SetServicesParams};
+    let mut batch = Vec::new();
+    let mut pending_paths = None;
+    if inner.services_dirty.swap(false, Ordering::AcqRel) {
+        let params = SetServicesParams {
+            services: inner.services_snapshot(),
+            offers: inner.offers_snapshot(),
+        };
+        if let Ok(raw) = serde_json::value::to_raw_value(&params) {
+            batch.push((Method::SetServices, raw, None));
+        }
+    }
+    let pr_supported = inner.peer_relay_server_supported.load(Ordering::Acquire);
+    if inner.peer_relay_dirty.swap(false, Ordering::AcqRel) && pr_supported {
+        #[cfg(feature = "daemon")]
+        let offer_host = inner.peer_relay_offer_host.load(Ordering::Acquire);
+        #[cfg(not(feature = "daemon"))]
+        let offer_host = false;
+        if let Ok(raw) = crate::control::encode_set_peer_relay_params(true, offer_host) {
+            batch.push((Method::SetPeerRelay, raw, None));
+        }
+    }
+    if inner.paths_report_reset.swap(false, Ordering::AcqRel) {
+        *reported_paths = None;
+    }
+    if inner.paths_report_dirty.swap(false, Ordering::AcqRel)
+        && pr_supported
+        && last_paths_report.elapsed() >= Duration::from_secs(5)
+    {
+        if let Some(path) = read(&inner.path).as_ref() {
+            let report = path.direct_paths_report();
+            if reported_paths.as_ref() != Some(&report) {
+                if let Ok(raw) = crate::control::encode_report_paths_params(&report.0, report.1) {
+                    batch.push((Method::ReportPaths, raw, None));
+                    pending_paths = Some(report);
+                }
+            }
+        }
+    }
+    let wakes = std::mem::take(&mut *lock(&inner.peer_relay_wakes));
+    if pr_supported {
+        for (relay, peer, nonce) in wakes {
+            if let Ok(raw) = crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce)
+            {
+                batch.push((Method::PeerRelayWake, raw, Some(peer)));
+            }
+        }
+    }
+    (batch, pending_paths)
 }
 
 /// Reports observed connection events to the server in batches.
@@ -3221,9 +3840,483 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
+struct Replicas {
+    version: u64,
+    failed_tcp: Vec<(NodeId, u16, std::time::Instant)>,
+    cursors: Vec<(String, usize)>,
+    #[cfg(feature = "daemon")]
+    chosen: Vec<(String, String)>,
+}
+
+// Recheck lazily after each await. Skipping a withdrawn peer costs no dial.
+fn attempts(
+    keys: Vec<NodeId>,
+    mut eligible: impl FnMut(NodeId) -> bool,
+) -> impl Iterator<Item = NodeId> {
+    keys.into_iter().filter(move |key| eligible(*key))
+}
+
+fn failed_open(replicas: &Mutex<Replicas>, peer: NodeId, port: u16, code: ErrorCode) -> bool {
+    if !matches!(
+        code,
+        ErrorCode::Timeout
+            | ErrorCode::PeerUnreachable
+            | ErrorCode::PeerPaused
+            | ErrorCode::ServiceUnavailable
+            | ErrorCode::PortNotPublished
+            | ErrorCode::IoError
+            | ErrorCode::Cancelled
+    ) {
+        return false;
+    }
+    let mut state = lock(replicas);
+    if state.failed_tcp.len() == 256 {
+        state.failed_tcp.remove(0);
+    }
+    state
+        .failed_tcp
+        .push((peer, port, std::time::Instant::now()));
+    true
+}
+
+async fn open_replica<T, F: std::future::Future<Output = Result<T, ErrorObject>>>(
+    replicas: &Mutex<Replicas>,
+    port: u16,
+    eligible: impl Iterator<Item = NodeId>,
+    dial: impl Fn(NodeId) -> F,
+) -> Result<(NodeId, T), ErrorObject> {
+    let mut last = ErrorObject::from_code(ErrorCode::Timeout);
+    for peer in eligible.take(3) {
+        match tokio::time::timeout(Duration::from_millis(1500), dial(peer))
+            .await
+            .unwrap_or_else(|_| Err(ErrorObject::from_code(ErrorCode::Timeout)))
+        {
+            Ok(stream) => return Ok((peer, stream)),
+            Err(e) if failed_open(replicas, peer, port, e.code) => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+impl Replicas {
+    fn order(
+        &mut self,
+        map: &Netmap,
+        name: &str,
+        mut keys: Vec<NodeId>,
+        proto: Proto,
+        port: u16,
+    ) -> Result<Vec<NodeId>, ErrorObject> {
+        let mut reason = ErrorCode::PolicyDenied;
+        keys.retain(|key| {
+            let Some(p) = map.peers.iter().find(|p| p.key == *key) else {
+                return false;
+            };
+            if !p.allow_out.allows(proto, port) {
+                return false;
+            }
+            if !p.online || p.paused {
+                if reason == ErrorCode::PolicyDenied {
+                    reason = if p.paused {
+                        ErrorCode::PeerPaused
+                    } else {
+                        ErrorCode::PeerUnreachable
+                    }
+                }
+                return false;
+            }
+            reason = ErrorCode::ServiceUnavailable;
+            p.services.iter().any(|s| {
+                s.proto == proto
+                    && s.port == port
+                    && (proto != Proto::Tcp || s.available != Some(false))
+            })
+        });
+        if keys.is_empty() {
+            return Err(ErrorObject::from_code(reason));
+        }
+        if self.version != map.version {
+            self.version = map.version;
+            self.failed_tcp.clear();
+        }
+        self.failed_tcp
+            .retain(|(_, _, t)| t.elapsed() < Duration::from_secs(5));
+        let healthy = |k: &NodeId| {
+            proto != Proto::Tcp
+                || !self
+                    .failed_tcp
+                    .iter()
+                    .any(|(id, p, _)| id == k && *p == port)
+        };
+        if keys.iter().any(healthy) {
+            keys.retain(healthy)
+        }
+        let i = self
+            .cursors
+            .iter()
+            .position(|(n, _)| n == name)
+            .unwrap_or_else(|| {
+                if self.cursors.len() == 1024 {
+                    self.cursors.remove(0);
+                }
+                self.cursors.push((name.to_owned(), 0));
+                self.cursors.len() - 1
+            });
+        let cursor = &mut self.cursors[i].1;
+        let n = keys.len();
+        keys.rotate_left(*cursor % n);
+        *cursor = cursor.wrapping_add(1);
+        Ok(keys)
+    }
+}
+
+impl Node {
+    fn selection(
+        &self,
+        target: &Target,
+        proto: Proto,
+        port: u16,
+    ) -> Result<(Vec<NodeId>, bool), ErrorObject> {
+        if port == 0 {
+            return Err(ErrorObject::from_code(ErrorCode::InvalidArgument));
+        }
+        let guard = read(&self.inner.lock);
+        let map = self
+            .netmap()
+            .ok_or_else(|| ErrorObject::from_code(ErrorCode::PeerUnreachable))?;
+        let (keys, service) = target.candidates_with_names(&map, guard.as_ref())?;
+        if !service {
+            return Ok((keys, false));
+        }
+        let name = target.as_text().trim_end_matches('.').to_ascii_lowercase();
+        lock(&self.inner.replicas)
+            .order(&map, &name, keys, proto, port)
+            .map(|keys| (keys, true))
+    }
+
+    #[cfg(feature = "daemon")]
+    /// Successful named dials, most recent peer per destination.
+    pub fn chosen_replicas(&self) -> Vec<(String, String)> {
+        lock(&self.inner.replicas).chosen.clone()
+    }
+
+    fn selected(&self, _target: &Target, _port: u16, _peer: NodeId) {
+        #[cfg(feature = "daemon")]
+        {
+            let mut state = lock(&self.inner.replicas);
+            let name = format!("{_target}:{_port}");
+            state.chosen.retain(|(n, _)| *n != name);
+            if state.chosen.len() == 256 {
+                state.chosen.remove(0);
+            }
+            state.chosen.push((name, _peer.to_hex()));
+        }
+    }
+
+    /// Candidates for an approved ingress that accepts any publisher.
+    pub fn tcp_publishers(
+        &self,
+        port: u16,
+    ) -> Result<impl Iterator<Item = NodeId> + '_, ErrorObject> {
+        let map = self
+            .netmap()
+            .ok_or_else(|| ErrorObject::from_code(ErrorCode::PeerUnreachable))?;
+        let keys = map.peers.iter().map(|p| p.key).collect();
+        let peers = lock(&self.inner.replicas).order(
+            &map,
+            &format!(":tcp:{port}"),
+            keys,
+            Proto::Tcp,
+            port,
+        )?;
+        Ok(attempts(peers, move |key| {
+            self.netmap()
+                .is_some_and(|map| Self::publishes(&map, Proto::Tcp, port, key))
+        }))
+    }
+    /// Cool down only failed opens, never a policy rejection.
+    pub fn failed_open(&self, peer: NodeId, port: u16, code: ErrorCode) -> bool {
+        failed_open(&self.inner.replicas, peer, port, code)
+    }
+    /// Selects a replica before returning the accepted stream.
+    #[inline(never)]
+    pub async fn dial_tcp_target(
+        &self,
+        target: &Target,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        let (keys, service) = self.selection(target, Proto::Tcp, port)?;
+        if !service {
+            return self.dial_tcp(keys[0], port).await;
+        }
+        let eligible = attempts(keys, |key| {
+            self.replica_eligible(target, Proto::Tcp, port, key)
+        });
+        let (peer, stream) = open_replica(&self.inner.replicas, port, eligible, |peer| {
+            self.dial_replica(peer, port)
+        })
+        .await?;
+        self.selected(target, port, peer);
+        Ok(stream)
+    }
+
+    pub(crate) fn replica_eligible(
+        &self,
+        target: &Target,
+        proto: Proto,
+        port: u16,
+        key: NodeId,
+    ) -> bool {
+        let guard = read(&self.inner.lock);
+        let Some(map) = self.netmap() else {
+            return false;
+        };
+        let keys = target.candidates_with_names(&map, guard.as_ref());
+        keys.is_ok_and(|(keys, service)| service && keys.contains(&key))
+            && Self::publishes(&map, proto, port, key)
+    }
+
+    fn publishes(map: &Netmap, proto: Proto, port: u16, key: NodeId) -> bool {
+        map.peers.iter().any(|p| {
+            p.key == key
+                && p.online
+                && !p.paused
+                && p.allow_out.allows(proto, port)
+                && p.services.iter().any(|s| {
+                    s.proto == proto
+                        && s.port == port
+                        && (proto != Proto::Tcp || s.available != Some(false))
+                })
+        })
+    }
+    async fn associate_replica(
+        &self,
+        target: &Target,
+        port: u16,
+        key: NodeId,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let socket = self.dial_udp(key, port).await?;
+        if !self.replica_eligible(target, Proto::Udp, port, key) {
+            return Err(ErrorObject::from_code(ErrorCode::ServiceUnavailable));
+        }
+        self.selected(target, port, key);
+        Ok(socket)
+    }
+    pub(crate) async fn open_udp_replica(
+        &self,
+        target: &Target,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let (keys, service) = self.selection(target, Proto::Udp, port)?;
+        if !service {
+            return Err(ErrorObject::from_code(ErrorCode::NotFound));
+        }
+        self.associate_replica(target, port, keys[0]).await
+    }
+    /// Opens a datagram association on an eligible replica.
+    #[inline(never)]
+    pub async fn dial_udp_target(
+        &self,
+        target: &Target,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let (keys, service) = self.selection(target, Proto::Udp, port)?;
+        if !service {
+            return self.dial_udp(keys[0], port).await;
+        }
+        let socket = self.associate_replica(target, port, keys[0]).await?;
+        Ok(socket.follow(self.clone(), target.clone(), port))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_dial_reaches_the_next_online_replica_after_backend_refusal() {
+        let first = NodeId::from_bytes([1; 32]);
+        let second = NodeId::from_bytes([2; 32]);
+        let healthy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = refused.local_addr().unwrap();
+        drop(refused);
+        let running = healthy.local_addr().unwrap();
+        let replicas = Mutex::new(Replicas::default());
+        let (selected, stream) = open_replica(
+            &replicas,
+            80,
+            attempts(vec![first, second], |_| true),
+            |peer| async move {
+                let addr = if peer == first { closed } else { running };
+                tokio::net::TcpStream::connect(addr)
+                    .await
+                    .map_err(|_| ErrorObject::from_code(ErrorCode::PeerUnreachable))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected, second);
+        assert_eq!(stream.peer_addr().unwrap(), running);
+        let denied = open_replica(
+            &replicas,
+            80,
+            [first, second].into_iter(),
+            |peer| async move {
+                if peer == first {
+                    Err(ErrorObject::from_code(ErrorCode::PolicyDenied))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn rotation_filters_unusable_ports_and_skips_failed_replicas_until_a_new_map() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_proto::netmap::{Peer, RelayTicket, SelfNode};
+        use latchet_proto::policy::{AllowList, PortSpec};
+        let id = NetworkId::from_bytes([1; 16]);
+        let key = |i| NodeId::from_bytes([i; 32]);
+        let addr = |i| latchet_proto::names::node_ip6(&id, &key(i));
+        let mut map = Netmap {
+            version: 1,
+            network: Network {
+                id,
+                suffix: "latchet.internal".into(),
+            },
+            self_node: SelfNode {
+                key: key(9),
+                name: NodeName::parse("caller").unwrap(),
+                ip6: addr(9),
+                tags: vec![],
+                expires_at: None,
+                routes_in: None,
+                routes_out: None,
+            },
+            peers: (1..=8)
+                .map(|i| Peer {
+                    name: NodeName::parse(&format!("web-{i}")).unwrap(),
+                    key: key(i),
+                    ip6: addr(i),
+                    tags: vec![],
+                    online: i != 1,
+                    paused: i == 2,
+                    endpoints: vec![],
+                    home_relay: None,
+                    services: vec![Service {
+                        proto: Proto::Tcp,
+                        port: if i == 3 { 81 } else { 80 },
+                        available: (i == 4).then_some(false),
+                    }],
+                    allow_in: AllowList::empty(),
+                    allow_out: if i == 5 {
+                        AllowList::empty()
+                    } else {
+                        AllowList::canonicalise(vec![PortSpec::tcp(80)])
+                    },
+                    lock: None,
+                    offers: Default::default(),
+                })
+                .collect(),
+            relays: vec![],
+            relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
+            endpoints: vec![],
+            server_time: 0,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+        let mut state = Replicas::default();
+        let candidates = || (1..=8).map(key).collect();
+        assert_eq!(
+            state
+                .order(&map, "web", candidates(), Proto::Tcp, 80)
+                .unwrap(),
+            vec![key(6), key(7), key(8)]
+        );
+        assert_eq!(
+            state
+                .order(&map, "web", candidates(), Proto::Tcp, 80)
+                .unwrap()[0],
+            key(7)
+        );
+        state
+            .failed_tcp
+            .push((key(6), 80, std::time::Instant::now()));
+        assert_eq!(
+            state
+                .order(&map, "web", candidates(), Proto::Tcp, 80)
+                .unwrap(),
+            vec![key(7), key(8)]
+        );
+        for peer in &mut map.peers[5..] {
+            peer.allow_out = AllowList::canonicalise(vec![
+                PortSpec::tcp(80),
+                PortSpec::tcp(81),
+                PortSpec::udp(80),
+            ]);
+            peer.services.extend([
+                Service {
+                    proto: Proto::Tcp,
+                    port: 81,
+                    available: None,
+                },
+                Service {
+                    proto: Proto::Udp,
+                    port: 80,
+                    available: None,
+                },
+            ]);
+        }
+        for (proto, port) in [(Proto::Tcp, 81), (Proto::Udp, 80)] {
+            assert!(state
+                .order(&map, "other", candidates(), proto, port)
+                .unwrap()
+                .contains(&key(6)));
+        }
+        map.version += 1;
+        assert_eq!(
+            state
+                .order(&map, "web", candidates(), Proto::Tcp, 80)
+                .unwrap()[0],
+            key(6)
+        );
+        map.peers[0].online = true;
+        let ordered = Replicas::default()
+            .order(&map, "web", candidates(), Proto::Tcp, 80)
+            .unwrap();
+        let withdrawn = std::cell::Cell::new(false);
+        let mut remaining = attempts(ordered, |id| {
+            !withdrawn.get() || (id != key(6) && id != key(7))
+        });
+        assert_eq!(remaining.next(), Some(key(1)));
+        withdrawn.set(true);
+        assert_eq!(remaining.collect::<Vec<_>>(), vec![key(8)]);
+        map.peers[0].online = false;
+        for (i, code) in [
+            (1, ErrorCode::PeerUnreachable),
+            (2, ErrorCode::PeerPaused),
+            (3, ErrorCode::ServiceUnavailable),
+            (4, ErrorCode::ServiceUnavailable),
+            (5, ErrorCode::PolicyDenied),
+        ] {
+            assert_eq!(
+                state
+                    .order(&map, "web", vec![key(i)], Proto::Tcp, 80)
+                    .unwrap_err()
+                    .code,
+                code
+            );
+        }
+    }
 
     fn endpoint(text: &str) -> ControlEndpoint {
         ControlEndpoint::parse(text).expect("endpoint")
@@ -3233,6 +4326,11 @@ mod tests {
     fn the_endpoint_that_answered_moves_to_the_front_and_the_rest_keep_their_order() {
         let join = Join {
             endpoints: Mutex::new(vec![
+                endpoint("a.example:7300"),
+                endpoint("b.example:7300"),
+                endpoint("c.example:7300"),
+            ]),
+            canonical: Mutex::new(vec![
                 endpoint("a.example:7300"),
                 endpoint("b.example:7300"),
                 endpoint("c.example:7300"),
@@ -3250,6 +4348,22 @@ mod tests {
             order(&join),
             ["c.example:7300", "a.example:7300", "b.example:7300"]
         );
+        assert_eq!(
+            join.primary().as_ref().map(ToString::to_string).as_deref(),
+            Some("a.example:7300")
+        );
+        let (canonical, preferred) = join.canonical_and_preferred();
+        assert_eq!(
+            canonical
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["a.example:7300", "b.example:7300", "c.example:7300"]
+        );
+        assert_eq!(
+            preferred.as_ref().map(ToString::to_string).as_deref(),
+            Some("c.example:7300")
+        );
         join.promote(&endpoint("c.example:7300"));
         assert_eq!(
             order(&join),
@@ -3262,19 +4376,24 @@ mod tests {
 
     #[test]
     fn a_start_refused_for_the_registration_rate_says_so() {
-        let refused = startup_timeout_error(Some(ErrorCode::RateLimited));
+        let refused = startup_timeout_error(Some(ErrorCode::RateLimited), None);
         assert_eq!(refused.code, ErrorCode::RateLimited);
         assert!(refused.message.contains("too many registrations"));
         assert!(!refused.hint.contains("join key"));
         for other in [None, Some(ErrorCode::ControlUnavailable)] {
-            assert_eq!(startup_timeout_error(other).code, ErrorCode::Timeout);
+            assert_eq!(startup_timeout_error(other, None).code, ErrorCode::Timeout);
         }
+        let proxied = startup_timeout_error(None, Some("http://127.0.0.1:9"));
+        assert_eq!(proxied.code, ErrorCode::Timeout);
+        assert!(proxied.message.contains("http://127.0.0.1:9"));
+        assert!(proxied.hint.contains("HTTPS_PROXY"));
     }
 
     #[test]
     fn a_list_from_the_server_replaces_the_saved_one_and_keeps_the_answering_endpoint_first() {
         let join = Join {
             endpoints: Mutex::new(vec![endpoint("b.example:7300"), endpoint("a.example:7300")]),
+            canonical: Mutex::new(vec![endpoint("b.example:7300"), endpoint("a.example:7300")]),
             token: None,
         };
         join.replace(vec![
@@ -3290,6 +4409,10 @@ mod tests {
             order,
             ["b.example:7300", "a.example:7300", "c.example:7300"]
         );
+        assert_eq!(
+            join.primary().as_ref().map(ToString::to_string).as_deref(),
+            Some("a.example:7300")
+        );
         // An endpoint the server dropped is not kept.
         join.replace(vec![endpoint("c.example:7300")]);
         let order: Vec<String> = lock(&join.endpoints)
@@ -3297,5 +4420,9 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(order, ["c.example:7300"]);
+        assert_eq!(
+            join.primary().as_ref().map(ToString::to_string).as_deref(),
+            Some("c.example:7300")
+        );
     }
 }

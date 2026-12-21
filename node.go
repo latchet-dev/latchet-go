@@ -124,6 +124,9 @@ type Node struct {
 	timeout time.Duration
 	closed  atomic.Bool
 
+	closeMu  sync.Mutex
+	closeErr error
+
 	servicesMu sync.Mutex
 	services   []uint64
 
@@ -212,17 +215,22 @@ func Up(ctx context.Context, options Options) (*Node, error) {
 // never carried data returns immediately.
 //
 // The node runs the shutdown itself; Close waits for it for a bounded time and
-// then releases the node. Close always returns nil: use the node's status
-// before closing when the outcome of a transfer matters, or WaitClosed on the
-// connection that carried it.
+// then releases the node. Close returns nil on normal shutdown and reports any
+// internal failure; use the node's status before closing when the outcome of a
+// transfer matters, or WaitClosed on the connection that carried it.
 //
 // It is safe to call more than once and from several goroutines; only the
-// first call does the work and later calls return at once. Connections
+// first call does the work and all calls wait for its result. Connections
 // already handed out end when the node closes; a UDP receive that is waiting
 // reports net.ErrClosed and a UDP association reports io.EOF.
 func (n *Node) Close() error {
-	if n == nil || n.closed.Swap(true) {
+	if n == nil {
 		return nil
+	}
+	n.closeMu.Lock()
+	defer n.closeMu.Unlock()
+	if n.closed.Swap(true) {
+		return n.closeErr
 	}
 	// The handles are detached from the node first and closed after the lock is
 	// released: their Close forgets them from the same map, so closing one while
@@ -234,8 +242,13 @@ func (n *Node) Close() error {
 	}
 	n.listeners = nil
 	n.listenersMu.Unlock()
+	recordErr := func(err error) {
+		if n.closeErr == nil && err != nil {
+			n.closeErr = err
+		}
+	}
 	for _, listener := range streams {
-		_ = listener.Close()
+		recordErr(listener.Close())
 	}
 
 	// UDP handles are closed before the node, so a receive that is already
@@ -253,27 +266,32 @@ func (n *Node) Close() error {
 	n.udpSockets = nil
 	n.udpMu.Unlock()
 	for _, listener := range datagrams {
-		_ = listener.Close()
+		recordErr(listener.Close())
 	}
 	for _, socket := range associations {
-		_ = socket.Close()
+		recordErr(socket.Close())
 	}
 
 	n.servicesMu.Lock()
 	for _, service := range n.services {
-		ffiServiceFree(service)
+		if failure := ffiServiceClose(service); failure != nil {
+			recordErr(failure)
+		}
 	}
 	n.services = nil
 	n.servicesMu.Unlock()
 
 	// The node owns its shutdown: this call starts it and waits, and the free
 	// below waits for the same shutdown a little longer before it releases the
-	// handle. Neither wait running out stops the shutdown itself. The handle
-	// field is never written after Up, so a concurrent call cannot observe a
-	// half-cleared node.
-	_ = ffiShutdown(n.handle, int32((5 * time.Second).Milliseconds()))
-	ffiNodeFree(n.handle)
-	return nil
+	// handle. Neither wait running out stops the shutdown itself, but an
+	// internal error (such as a caught panic) is never swallowed as success.
+	if failure := ffiShutdown(n.handle, int32((5 * time.Second).Milliseconds())); failure != nil && failure.Code == "internal" {
+		recordErr(failure)
+	}
+	if failure := ffiNodeClose(n.handle); failure != nil {
+		recordErr(failure)
+	}
+	return n.closeErr
 }
 
 // Shutdown is Close under the name the other SDKs use.

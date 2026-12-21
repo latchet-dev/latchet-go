@@ -332,6 +332,11 @@ impl ProxyUrl {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// True when the proxy URL carried a user name or password.
+    pub fn has_auth(&self) -> bool {
+        self.auth.is_some()
+    }
 }
 
 impl fmt::Display for ProxyUrl {
@@ -702,13 +707,12 @@ impl ProxySettings {
             stream.set_nodelay(true).ok();
             return Ok(stream);
         }
-        let mut stream =
-            crate::egress::connect_tcp(format!("{}:{}", self.proxy.host, self.proxy.port))
-                .await
-                .map_err(|source| ProxyError::Connect {
-                    proxy: self.proxy.to_string(),
-                    source,
-                })?;
+        let mut stream = crate::egress::connect_tcp((self.proxy.host.as_str(), self.proxy.port))
+            .await
+            .map_err(|source| ProxyError::Connect {
+                proxy: self.proxy.to_string(),
+                source,
+            })?;
         stream.set_nodelay(true).ok();
         match self.proxy.scheme {
             ProxyScheme::Http => http_connect(&mut stream, &self.proxy, target).await?,

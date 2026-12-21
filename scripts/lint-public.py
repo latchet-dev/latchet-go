@@ -123,8 +123,8 @@ LANG_SWITCHER_RE = re.compile(r'<div class="langs">.*?</div>')
 SOURCE_SHA_RE = re.compile(r"<!--\s*source-sha256:\s*([0-9a-f]{64})\s*-->")
 LATCHET_SUBCOMMANDS = {
     "up", "login", "status", "peers", "services", "expose", "forward", "routes", "set",
-    "proxy", "local-proxy", "ping", "down", "logout", "admin", "events", "doctor", "audit", "cross-org",
-    "help", "--version", "-V", "--help", "-h",
+    "proxy", "local-proxy", "ping", "down", "logout", "uninstall", "admin", "events", "doctor", "audit", "cross-org",
+    "version", "help", "--version", "-V", "--help", "-h",
 }
 LATCHET_SERVER_SUBCOMMANDS = {
     "init", "run", "restore", "admin", "help", "--version", "-V", "--help", "-h",
@@ -154,7 +154,17 @@ EXCEPTIONS = {
                                    ("scripts/lint-public.py", "\"QUESTIONS.md"),
                                    ("scripts/lint-public.py", "\"HANDOFF.md")},
     "process or owner cost": {("scripts/lint-public.py", "billing multiplier")},
-    "project plan ID": {("scripts/lint-public.py", "U00020000")},
+    "project plan ID": {("scripts/lint-public.py", "U00020000"),
+                        # The X server's socket path in the browser opener.
+                        ("crates/latchet-cli/src/sys/browser.rs", "X" "11"),
+                        ("crates/latchet-cli/src/sys/browser.rs", "X" "0"),
+                        ("native/crates/latchet-cli/src/sys/browser.rs", "X" "11"),
+                        ("native/crates/latchet-cli/src/sys/browser.rs", "X" "0")},
+    # macOS Directory Service record path in user_home_of and its test.
+    "internal infrastructure": {
+        ("scripts/get.sh", "/User" "s/"),
+        ("scripts/test-get-sh.sh", "/User" "s/"),
+    },
 }
 
 

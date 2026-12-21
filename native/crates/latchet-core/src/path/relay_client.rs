@@ -251,6 +251,10 @@ struct Credentials {
     ticket: Arc<Mutex<Option<RelayTicket>>>,
 }
 
+/// Optional hook back to [`super::PathLayer`] for non-QUIC relayed frames and `PEER_GONE`.
+#[doc(hidden)]
+pub type PathLayerHook = std::sync::Weak<super::PathLayer>;
+
 /// Everything one relay client task needs.
 pub struct ClientConfig {
     /// Relay identifier, for logs and status.
@@ -299,6 +303,10 @@ pub struct ClientConfig {
     /// the relay announced. Read before every keepalive, so a change applies
     /// from the next one. Only the UDP session uses it.
     pub keepalive_secs: Arc<std::sync::atomic::AtomicU64>,
+    /// Optional weak reference to the owning `PathLayer` for non-QUIC relayed
+    /// payloads (`first_byte < 0x40`) and validated `PEER_GONE(dst)` notifications.
+    #[doc(hidden)]
+    pub path_layer: Option<PathLayerHook>,
 }
 
 /// An authenticated relay session, ready to carry datagrams.
@@ -636,80 +644,144 @@ async fn tcp_authenticate(
     config: &mut ClientConfig,
     credentials: &Credentials,
 ) -> Result<Session, AuthFailure> {
-    for addr in config.tcp_addrs.clone() {
+    let uses_proxy = config.proxy.as_ref().is_some_and(|proxy| {
+        config.tcp_addrs.iter().any(|addr| {
+            crate::proxy::TargetAddr::from_socket_addr(*addr)
+                .is_ok_and(|target| proxy.uses_proxy_for(&target))
+        })
+    });
+    if uses_proxy {
+        for addr in config.tcp_addrs.clone() {
+            if stopping(config) {
+                return Err(AuthFailure::Retry);
+            }
+            let link = match TcpLink::connect(
+                config.relay_key,
+                addr,
+                config.fallback.tcp_connect_timeout,
+                config.shutdown.clone(),
+                config.proxy.as_deref(),
+            )
+            .await
+            {
+                Ok(link) => link,
+                Err(error) => {
+                    debug!(relay = %config.id, %addr, %error, "the relay TCP fallback could not connect");
+                    continue;
+                }
+            };
+            match authenticate_tcp_link(config, credentials, link, addr).await {
+                Ok(Some(session)) => return Ok(session),
+                Ok(None) => continue,
+                Err(failure) => return Err(failure),
+            }
+        }
+        return Err(AuthFailure::Retry);
+    }
+
+    let mut remaining = config.tcp_addrs.clone();
+    while !remaining.is_empty() {
         if stopping(config) {
             return Err(AuthFailure::Retry);
         }
-        let mut link = match TcpLink::connect(
+        let (link, peer) = match TcpLink::connect_any(
             config.relay_key,
-            addr,
+            &remaining,
             config.fallback.tcp_connect_timeout,
             config.shutdown.clone(),
-            config.proxy.as_deref(),
         )
         .await
         {
-            Ok(link) => link,
-            Err(error) => {
-                debug!(relay = %config.id, %addr, %error, "the relay TCP fallback could not connect");
+            Ok(connected) => connected,
+            Err((Some(peer), error)) => {
+                debug!(relay = %config.id, addr = %peer, %error, "the relay TCP fallback failed TLS handshake");
+                let before = remaining.len();
+                remaining.retain(|candidate| *candidate != peer);
+                if remaining.len() == before {
+                    break;
+                }
                 continue;
             }
+            Err((None, error)) => {
+                debug!(relay = %config.id, %error, "the relay TCP fallback could not connect");
+                break;
+            }
         };
-        let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
-        let hello = RelayMessage::Hello(Hello {
-            nonce: hello_nonce,
-            node: credentials.local_id,
-        });
-        if link.send(&hello).await.is_err() {
-            continue;
+        let before = remaining.len();
+        remaining.retain(|candidate| *candidate != peer);
+        if remaining.len() == before {
+            remaining.clear();
         }
-        let sent_at = Instant::now();
-        let deadline = sent_at + config.fallback.udp_handshake_timeout;
-        let Some(challenge) = wait_tcp_challenge(config, &mut link, deadline, hello_nonce).await
-        else {
-            debug!(relay = %config.id, %addr, "the relay TCP fallback did not answer");
-            continue;
-        };
-        let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
-        let auth = match build_auth(credentials, &challenge, auth_nonce) {
-            AuthBuild::Ready(message) => *message,
-            AuthBuild::NoTicket => {
-                debug!(relay = %config.id, "no relay ticket yet");
-                return Err(AuthFailure::Retry);
-            }
-            AuthBuild::BadTicket => {
-                debug!(relay = %config.id, "the relay ticket is not usable");
-                return Err(AuthFailure::Retry);
-            }
-        };
-        if link.send(&auth).await.is_err() {
-            continue;
-        }
-        let rtt = sent_at.elapsed();
-        match wait_tcp_auth(config, &mut link, credentials, auth_nonce).await {
-            Some(Ok(auth_ok)) => {
-                debug!(relay = %config.id, %addr, "relay TCP fallback session established");
-                return Ok(Session {
-                    expires_at: ticket_expires_at(config).unwrap_or(0),
-                    link: Link::Tcp(link),
-                    keepalive: keepalive_of(&auth_ok),
-                    observed: auth_ok.observed_addr,
-                    rtt: Some(rtt),
-                    replies: PendingReplies::default(),
-                });
-            }
-            Some(Err(code)) => {
-                debug!(
-                    relay = %config.id,
-                    code = %code.name(),
-                    "the relay refused authentication over TCP"
-                );
-                return Err(AuthFailure::Retry);
-            }
-            None => continue,
+        match authenticate_tcp_link(config, credentials, link, peer).await {
+            Ok(Some(session)) => return Ok(session),
+            Ok(None) => continue,
+            Err(failure) => return Err(failure),
         }
     }
     Err(AuthFailure::Retry)
+}
+
+/// Runs the Hello/Challenge/Auth exchange on an already connected relay TCP
+/// link. Returns `Ok(None)` when this link did not answer and the caller may
+/// try another address.
+async fn authenticate_tcp_link(
+    config: &mut ClientConfig,
+    credentials: &Credentials,
+    mut link: TcpLink,
+    addr: SocketAddr,
+) -> Result<Option<Session>, AuthFailure> {
+    let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
+    let hello = RelayMessage::Hello(Hello {
+        nonce: hello_nonce,
+        node: credentials.local_id,
+    });
+    if link.send(&hello).await.is_err() {
+        return Ok(None);
+    }
+    let sent_at = Instant::now();
+    let deadline = sent_at + config.fallback.udp_handshake_timeout;
+    let Some(challenge) = wait_tcp_challenge(config, &mut link, deadline, hello_nonce).await else {
+        debug!(relay = %config.id, %addr, "the relay TCP fallback did not answer");
+        return Ok(None);
+    };
+    let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
+    let auth = match build_auth(credentials, &challenge, auth_nonce) {
+        AuthBuild::Ready(message) => *message,
+        AuthBuild::NoTicket => {
+            debug!(relay = %config.id, "no relay ticket yet");
+            return Err(AuthFailure::Retry);
+        }
+        AuthBuild::BadTicket => {
+            debug!(relay = %config.id, "the relay ticket is not usable");
+            return Err(AuthFailure::Retry);
+        }
+    };
+    if link.send(&auth).await.is_err() {
+        return Ok(None);
+    }
+    let rtt = sent_at.elapsed();
+    match wait_tcp_auth(config, &mut link, credentials, auth_nonce).await {
+        Some(Ok(auth_ok)) => {
+            debug!(relay = %config.id, %addr, "relay TCP fallback session established");
+            Ok(Some(Session {
+                expires_at: ticket_expires_at(config).unwrap_or(0),
+                link: Link::Tcp(link),
+                keepalive: keepalive_of(&auth_ok),
+                observed: auth_ok.observed_addr,
+                rtt: Some(rtt),
+                replies: PendingReplies::default(),
+            }))
+        }
+        Some(Err(code)) => {
+            debug!(
+                relay = %config.id,
+                code = %code.name(),
+                "the relay refused authentication over TCP"
+            );
+            Err(AuthFailure::Retry)
+        }
+        None => Ok(None),
+    }
 }
 
 /// The keepalive interval the relay asked for, clamped to a sane minimum.
@@ -991,7 +1063,14 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
                 Some(action) => {
                     let out = drain_outbound(actions, action);
                     for message in out.inbounds {
-                        if handle_inbound(&socket, &mut session.replies, message) {
+                        if handle_inbound(
+                            &socket,
+                            &mut session.replies,
+                            message,
+                            &config.id,
+                            config.relay_key,
+                            config.path_layer.as_ref(),
+                        ) {
                             missed = 0;
                         }
                     }
@@ -1258,7 +1337,14 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                     },
                     Some(_) => {},
                     None => {
-                        if handle_inbound(&socket, &mut replies, message) {
+                        if handle_inbound(
+                            &socket,
+                            &mut replies,
+                            message,
+                            &config.id,
+                            config.relay_key,
+                            config.path_layer.as_ref(),
+                        ) {
                             missed = 0;
                         }
                     }
@@ -1267,7 +1353,14 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
             message = inbound.recv() => match message {
                 None => break Served::Ended,
                 Some(message) => {
-                    if handle_inbound(&socket, &mut replies, message) {
+                    if handle_inbound(
+                        &socket,
+                        &mut replies,
+                        message,
+                        &config.id,
+                        config.relay_key,
+                        config.path_layer.as_ref(),
+                    ) {
                         missed = 0;
                     }
                 }
@@ -1344,9 +1437,25 @@ fn handle_inbound(
     socket: &Arc<PeerSocket>,
     replies: &mut PendingReplies,
     message: RelayMessage,
+    relay_id: &RelayId,
+    relay_key: NodeKey,
+    path_layer: Option<&PathLayerHook>,
 ) -> bool {
     match message {
         RelayMessage::Recv(recv) => {
+            if let Some(&first) = recv.payload.first() {
+                if first < 0x40 {
+                    if let Some(layer) = path_layer.and_then(std::sync::Weak::upgrade) {
+                        let _ = layer.handle_platform_recv_control(
+                            relay_id,
+                            NodeId::from_bytes(relay_key),
+                            recv.src,
+                            &recv.payload,
+                        );
+                        return true;
+                    }
+                }
+            }
             // The decoded payload is a fresh buffer; handing it over without
             // copying it again is what the relay framing already paid for.
             socket.deliver_owned(*recv.src.as_bytes(), recv.payload);
@@ -1356,7 +1465,15 @@ fn handle_inbound(
             replies.keepalive = None;
             true
         }
-        RelayMessage::PeerGone(gone) => replies.peer_gone(gone.nonce, gone.dst),
+        RelayMessage::PeerGone(gone) => {
+            let matched = replies.peer_gone(gone.nonce, gone.dst);
+            if matched {
+                if let Some(layer) = path_layer.and_then(std::sync::Weak::upgrade) {
+                    layer.on_platform_peer_gone(relay_id, NodeId::from_bytes(relay_key), gone.dst);
+                }
+            }
+            matched
+        }
         _ => false,
     }
 }
@@ -1640,6 +1757,7 @@ mod tests {
             },
             proxy: None,
             keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            path_layer: None,
         };
         let client = tokio::spawn(run(config));
 
@@ -1803,6 +1921,7 @@ mod tests {
             fallback: FallbackConfig::default(),
             proxy: None,
             keepalive_secs: Arc::new(AtomicU64::new(2)),
+            path_layer: None,
         }));
 
         tokio::time::timeout(
@@ -1860,20 +1979,78 @@ mod tests {
                 observed_addr: EndpointAddr::parse(endpoint).unwrap(),
             })
         };
-        assert!(!handle_inbound(&socket, &mut replies, ack([2; 16])));
-        assert!(handle_inbound(&socket, &mut replies, ack([1; 16])));
-        assert!(!handle_inbound(&socket, &mut replies, ack([1; 16])));
+        let rid = RelayId::parse("r1").unwrap();
+        let rkey = [9u8; 32];
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            ack([2; 16]),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(handle_inbound(
+            &socket,
+            &mut replies,
+            ack([1; 16]),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            ack([1; 16]),
+            &rid,
+            rkey,
+            None
+        ));
 
         let dst = NodeId::from_bytes([3; 32]);
         let other = NodeId::from_bytes([4; 32]);
         let gone = |nonce, dst| RelayMessage::PeerGone(PeerGone { nonce, dst });
         let send = RelaySend::encode_parts([3; 16], &dst, b"data").unwrap();
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            &rid,
+            rkey,
+            None
+        ));
         replies.sent(&send);
-        assert!(!handle_inbound(&socket, &mut replies, gone([1; 16], dst)));
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], other)));
-        assert!(handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([1; 16], dst),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], other),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            &rid,
+            rkey,
+            None
+        ));
     }
 
     fn queued_send(index: u8, len: usize) -> Action {
@@ -2051,6 +2228,7 @@ mod tests {
                 },
                 proxy: None,
                 keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                path_layer: None,
             },
             ProbeRelayTransport::TcpOnly,
         ));
