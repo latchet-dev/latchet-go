@@ -442,53 +442,91 @@ pub struct ForwardView {
 pub struct RouteView {
     /// Route name.
     pub name: String,
-    /// Router node name.
+    /// Name of the router the next request goes to first.
     pub via: String,
     /// Targets, as written in the route.
     pub targets: Vec<String>,
     /// Ports the route allows, canonical.
     pub ports: Vec<String>,
-    /// False while the router node has not turned the router role on, so the
-    /// route carries nothing yet.
+    /// False while the router in `via` has not turned the router role on, so
+    /// the route carries nothing through it yet.
     #[serde(default)]
     pub router_enabled: bool,
+    /// Every router of the route in the policy's order of preference, with
+    /// what each can do now.
+    #[serde(default)]
+    pub routers: Vec<RouterView>,
+}
+
+/// One router of a route and whether it can take requests now.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouterView {
+    /// Router node name.
+    pub name: String,
+    /// `in_use` for the router requests go to first, `standby` for a router
+    /// that is ready behind it, `down` for one that is offline, paused or
+    /// failed a recent request, and `router_off` for one whose router role is
+    /// off.
+    pub state: String,
 }
 
 /// The routes of a node in the authored terms the command shows.
 pub fn route_views(node: &Node) -> Vec<RouteView> {
-    let names: Vec<(latchet_proto::identity::NodeId, String)> = node
-        .peers()
-        .into_iter()
-        .map(|peer| (peer.key, peer.name.to_string()))
-        .collect();
-    // The router's own statement of consent, as the network map carries it.
-    let enabled: Vec<latchet_proto::identity::NodeId> = node
+    let peers = node
         .netmap()
-        .map(|map| {
-            map.peers
-                .iter()
-                .filter(|peer| peer.offers.router())
-                .map(|peer| peer.key)
-                .collect()
-        })
+        .map(|map| map.peers.clone())
         .unwrap_or_default();
+    let name_of = |key: latchet_proto::identity::NodeId| {
+        peers
+            .iter()
+            .find(|peer| peer.key == key)
+            .map(|peer| peer.name.to_string())
+            .unwrap_or_else(|| key.short())
+    };
     node.routes()
         .into_iter()
-        .map(|route| RouteView {
-            name: route.name,
-            via: names
+        .map(|route| {
+            // The same order a request takes: ready routers first.
+            let mut in_use = None;
+            let mut routers: Vec<RouterView> = route
+                .routers()
+                .map(|key| {
+                    let peer = peers.iter().find(|peer| peer.key == key);
+                    let state = match peer {
+                        Some(peer) if !peer.offers.router() => "router_off",
+                        Some(peer) if peer.online && !peer.paused && !node.router_failed(key) => {
+                            "standby"
+                        }
+                        _ => "down",
+                    };
+                    RouterView {
+                        name: name_of(key),
+                        state: state.to_owned(),
+                    }
+                })
+                .collect();
+            if let Some(first) = routers.iter_mut().find(|router| router.state == "standby") {
+                first.state = "in_use".to_owned();
+                in_use = Some(first.name.clone());
+            }
+            let via = in_use.unwrap_or_else(|| name_of(route.via));
+            let router_enabled = routers
                 .iter()
-                .find(|(key, _)| *key == route.via)
-                .map(|(_, name)| name.clone())
-                .unwrap_or_else(|| route.via.short()),
-            targets: route.targets.iter().map(ToString::to_string).collect(),
-            ports: route
-                .ports
-                .as_slice()
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            router_enabled: enabled.contains(&route.via),
+                .find(|router| router.name == via)
+                .is_some_and(|router| router.state != "router_off");
+            RouteView {
+                name: route.name,
+                via,
+                targets: route.targets.iter().map(ToString::to_string).collect(),
+                ports: route
+                    .ports
+                    .as_slice()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                router_enabled,
+                routers,
+            }
         })
         .collect()
 }
@@ -580,6 +618,10 @@ pub struct EventView {
     pub port: Option<u16>,
     /// Connection result or UDP drop reason.
     pub result: String,
+    /// For a connection: `outbound` when this node opened it, `inbound` when
+    /// the peer did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
     /// Name of the public ingress entry, for an ingress event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingress: Option<String>,
@@ -771,6 +813,10 @@ pub struct DoctorSnapshot {
     /// The custom names this node sees.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// The mark the daemon puts on its own sockets so that they pass outside
+    /// the tunnel; a probe needs the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_mark: Option<u32>,
     /// Outbound proxy URL configured on the daemon (credentials stripped), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_proxy: Option<String>,
@@ -860,6 +906,8 @@ pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> 
                     .get(&peer.key)
                     .cloned()
                     .unwrap_or((peer.online, None, None));
+            // What is left of a path to a peer that went offline is not one.
+            let path = path.filter(|_| online);
             PeerView {
                 key: peer.key.to_hex(),
                 name: peer.name.as_str().to_owned(),
@@ -908,9 +956,22 @@ pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
         published: publications.published_ports(),
         expose: publications.expose_views(),
         forward: publications.forward_views(),
-        proxy: publications.proxy_view(),
+        proxy: publications.proxy_view().map(without_credentials),
         peers,
     }
+}
+
+/// A list of services gets pasted into tickets, so the proxy is shown by its
+/// address only; `latchet proxy` prints the URLs that hold the token.
+fn without_credentials(mut proxy: ProxyView) -> ProxyView {
+    let strip = |url: &mut String| {
+        if let (Some(scheme), Some(at)) = (url.find("://"), url.rfind('@')) {
+            url.replace_range(scheme + 3..=at, "");
+        }
+    };
+    strip(&mut proxy.http_url);
+    strip(&mut proxy.socks5_url);
+    proxy
 }
 
 /// Builds the doctor snapshot of a running node.
@@ -996,6 +1057,7 @@ pub fn doctor_snapshot(
         router,
         routes_in,
         icmp_support,
+        bypass_mark: latchet_core::egress::bypass_mark(),
         outbound_proxy,
         outbound_proxy_has_auth,
         outbound_no_proxy,
@@ -1122,5 +1184,21 @@ mod dns_tests {
         other.recheck_libc(&|| false);
         other.settle_dns();
         assert_eq!(other.dns, "NRPT");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_list_shows_the_proxy_without_its_token() {
+        let proxy = without_credentials(ProxyView {
+            http_url: String::from("http://secret:secret@127.0.0.1:42119"),
+            socks5_url: String::from("socks5h://secret:secret@127.0.0.1:42119"),
+            port: 42119,
+        });
+        assert_eq!(proxy.http_url, "http://127.0.0.1:42119");
+        assert_eq!(proxy.socks5_url, "socks5h://127.0.0.1:42119");
     }
 }

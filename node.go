@@ -14,6 +14,9 @@ import (
 const (
 	// defaultTimeout is the deadline of a control call that does not carry one.
 	defaultTimeout = 30 * time.Second
+	// upTimeout is the same for joining. It is longer than the node's own limit
+	// of 30 seconds, whose error says what went wrong.
+	upTimeout = 2 * time.Minute
 	// maxTimeout is the longest deadline the C ABI accepts.
 	maxTimeout = 10 * time.Minute
 
@@ -96,6 +99,10 @@ type Status struct {
 	NodeID string `json:"node_id"`
 	// Name is the name the network assigned, once registered.
 	Name string `json:"name"`
+	// RenamedFrom is the name this node asked for, set only when the network
+	// uses another one: the name was taken, or this node had already joined
+	// under another name. Peers reach it under Name.
+	RenamedFrom string `json:"renamed_from"`
 	// IP6 is this node's network address (IPv6), empty before registration.
 	IP6 string `json:"ip6"`
 	// Network is the network this node joined.
@@ -159,11 +166,15 @@ func Up(ctx context.Context, options Options) (*Node, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	limit := options.Timeout
+	if limit <= 0 {
+		limit = upTimeout
+	}
 	native := upOptions{
 		joinToken: options.JoinToken,
 		stateDir:  options.StateDir,
 		name:      options.Name,
-		timeoutMS: timeoutMilliseconds(ctx, options.Timeout),
+		timeoutMS: timeoutMilliseconds(ctx, limit),
 	}
 	if options.Ephemeral {
 		native.flags |= flagEphemeral

@@ -3,7 +3,7 @@
 //! The daemon knows what it serves ([LocalProxyView]); this side adds what only
 //! the user's machine knows: the operating system's proxy setting, the route to
 //! the public internet and the proxy applications with a configuration. A person
-//! or a coding agent reads the result to decide what to change, and nothing here
+//! or an agent reads the result to decide what to change, and nothing here
 //! changes anything.
 
 use std::collections::BTreeMap;
@@ -116,7 +116,8 @@ pub fn env_vars(view: &LocalProxyView) -> Option<BTreeMap<String, String>> {
 /// PowerShell. Upper case first, then lower case.
 pub fn render_env(vars: &BTreeMap<String, String>, powershell: bool) -> String {
     let mut names: Vec<&String> = vars.keys().collect();
-    names.sort_by_key(|name| (name.chars().any(|c| c.is_ascii_lowercase()), name.as_str()));
+    names
+        .sort_unstable_by_key(|name| (name.chars().any(|c| c.is_ascii_lowercase()), name.as_str()));
     let mut out = String::new();
     for name in names {
         let value = &vars[name];
