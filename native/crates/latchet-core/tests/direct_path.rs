@@ -897,6 +897,96 @@ fn inbound_probes_are_rate_limited_per_source() {
 }
 
 #[test]
+fn a_new_source_port_does_not_buy_more_signature_checks() {
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let peer = Node::new(2, "198.51.100.20:5000");
+    let now = Instant::now();
+    me.state
+        .set_local_candidates(now, vec![host("192.0.2.10:4000")]);
+    me.state.on_netmap(now, &map_with(&me, &peer, &[]));
+
+    let mut forged = ping(&peer, me.id, [7; 12], unix_now(), me.addr);
+    let last = forged.len() - 1;
+    forged[last] ^= 0xff;
+    for port in 1..=1000u16 {
+        let source = address(&format!("198.51.100.66:{port}"));
+        let _ = me.state.on_path_datagram(now, source, &forged);
+    }
+    assert_eq!(me.state.stats().dropped_bad_signature, 200);
+}
+
+#[test]
+fn many_peers_behind_one_address_do_not_use_up_each_others_allowance() {
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let now = Instant::now();
+    let peers: Vec<Node> = (0..250u16)
+        .map(|index| Node::new(2 + index as u8, &format!("198.51.100.20:{}", 5000 + index)))
+        .collect();
+    let entries = peers
+        .iter()
+        .enumerate()
+        .map(|(index, peer)| peer_entry(index, peer, &[], None))
+        .collect();
+    me.state.on_netmap(now, &netmap(&me, entries));
+    me.state
+        .set_local_candidates(now, vec![host("192.0.2.10:4000")]);
+    for peer in &peers {
+        let message = ping(peer, me.id, [5; 12], unix_now(), me.addr);
+        let _ = me.state.on_path_datagram(now, peer.addr, &message);
+    }
+    // The probes sent back have a limit of their own, so only answers count.
+    assert_eq!(me.state.stats().pongs_sent, 250);
+}
+
+#[test]
+fn an_answer_to_no_probe_costs_no_signature_check() {
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let peer = Node::new(2, "198.51.100.20:5000");
+    let now = Instant::now();
+    me.state
+        .set_local_candidates(now, vec![host("192.0.2.10:4000")]);
+    me.state.on_netmap(now, &map_with(&me, &peer, &[]));
+
+    let mut forged = Pong::new([9; 12], peer.id, me.id, me.addr);
+    forged.sig = [0; 64];
+    let _ = me.state.on_path_datagram(now, peer.addr, &forged.encode());
+    assert_eq!(me.state.stats().dropped_unexpected, 1);
+    assert_eq!(me.state.stats().dropped_bad_signature, 0);
+}
+
+#[test]
+fn one_node_behind_a_relay_does_not_use_up_the_allowance_of_the_others() {
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let peer = Node::new(2, "198.51.100.20:5000");
+    let noisy = Node::new(3, "198.51.100.30:5000");
+    let now = Instant::now();
+    me.state.on_netmap(
+        now,
+        &netmap(
+            &me,
+            vec![
+                peer_entry(0, &peer, &[], Some("r1")),
+                peer_entry(1, &noisy, &[], Some("r1")),
+            ],
+        ),
+    );
+    me.state
+        .set_local_candidates(now, vec![host("192.0.2.10:4000")]);
+
+    let message = ping(&noisy, me.id, [3; 12], unix_now(), me.addr);
+    for _ in 0..300 {
+        let _ = me
+            .state
+            .on_relay_datagram(now, relay_addr(), noisy.id, &message);
+    }
+    let wanted = callme(&peer, me.id, unix_now(), vec![host("203.0.113.1:5000")]);
+    let _ = me
+        .state
+        .on_relay_datagram(now, relay_addr(), peer.id, &wanted);
+    assert_eq!(me.state.stats().callmes_accepted, 1);
+}
+
+#[test]
 fn outbound_pings_are_globally_rate_limited() {
     let mut me = Node::new(1, "192.0.2.10:4000");
     let now = Instant::now();
@@ -1120,6 +1210,31 @@ fn callme_rate_is_limited_per_peer() {
     }
     assert_eq!(me.state.stats().callmes_accepted, 2);
     assert!(me.state.stats().dropped_rate_limited >= 3);
+}
+
+#[test]
+fn a_peer_probing_every_address_we_have_is_always_answered() {
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let peer = Node::new(2, "198.51.100.20:5000");
+    let now = Instant::now();
+    me.state.on_netmap(now, &map_with(&me, &peer, &[]));
+    me.state
+        .set_local_candidates(now, vec![host("192.0.2.10:4000")]);
+
+    // One PING for each of 16 addresses every probe interval, for longer than
+    // a transaction is remembered.
+    let mut transaction = 0u16;
+    for round in 0..15 {
+        let at = now + PROBE_INTERVAL * round;
+        for _ in 0..MAX_CANDIDATES {
+            transaction += 1;
+            let mut tx_id = [0u8; 12];
+            tx_id[..2].copy_from_slice(&transaction.to_be_bytes());
+            let datagram = ping(&peer, me.id, tx_id, unix_now(), me.addr);
+            let out = me.state.on_path_datagram(at, peer.addr, &datagram);
+            assert_eq!(pongs(&out), 1, "PING {transaction} got no answer");
+        }
+    }
 }
 
 #[test]

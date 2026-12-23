@@ -14,6 +14,30 @@
 /// The framing layer rejects a longer payload before buffering its body.
 pub const MAX_CONTROL_FRAME: usize = 1 << 20;
 
+/// Largest frame payload a control connection may send before it has
+/// registered: the largest `register` request.
+///
+/// Every string member is counted at its own limit with each byte written as a
+/// six-byte `\\u00XX` escape, which some encoders do, and the two signed lock
+/// objects as base64url of their widest form (four bytes for three). The last
+/// term covers member names, punctuation and the numbers.
+pub const MAX_REGISTER_FRAME: usize = 6
+    * (MAX_JOIN_SECRET_LEN
+        + MAX_NODE_NAME_LEN
+        + MAX_HOSTNAME_LEN
+        + MAX_OS_LEN
+        + MAX_ARCH_LEN
+        + MAX_CLIENT_VERSION_LEN
+        + (MAX_SIGNED_GRANT + MAX_SIGNED_MEMBER) * 4 / 3)
+    + 1024;
+
+/// Widest signed lock grant: its tags and name, plus room for the prefix, the
+/// fixed-width fields and the signature.
+const MAX_SIGNED_GRANT: usize = MAX_TAGS_PER_NODE * (MAX_TAG_LEN + 1) + MAX_NODE_NAME_LEN + 256;
+
+/// Widest signed member declaration: its name, plus the same room.
+const MAX_SIGNED_MEMBER: usize = MAX_NODE_NAME_LEN + 256;
+
 /// Largest number of requests a client may have in flight on one connection.
 pub const MAX_INFLIGHT_REQUESTS: usize = 64;
 
@@ -364,6 +388,11 @@ pub const MAX_VIA_CONNECTIONS_PER_SOURCE: usize = 64;
 /// stall every other task of the process. Above this count requests are refused
 /// instead of queued.
 pub const MAX_VIA_CONCURRENT_RESOLUTIONS: usize = 32;
+
+/// Largest number of those resolutions one source node may hold at a time. As
+/// many as the connections it may open per second, so a burst that the
+/// connection limit accepts is not refused for its names.
+pub const MAX_VIA_RESOLUTIONS_PER_SOURCE: usize = 16;
 
 /// Largest number of new VIA connections one source node may open per second on
 /// one router.

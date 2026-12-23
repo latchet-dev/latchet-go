@@ -30,7 +30,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::identity::NodeId;
-use latchet_proto::ip::EndpointAddr;
+use latchet_proto::ip::{source_prefix, EndpointAddr};
 use latchet_proto::limits::MAX_PATH_CANDIDATES;
 use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathKind, RelayId};
 use latchet_proto::path::{classify, Callme, Candidate, DatagramClass, Ping, Pong, TX_ID_LEN};
@@ -83,8 +83,12 @@ pub const TIMESTAMP_WINDOW_SECS: u64 = 60;
 /// How long a PING may be answered by its PONG, in seconds.
 pub const PONG_WINDOW_SECS: u64 = 60;
 
-const PING_REPLAY_GLOBAL: usize = 4096;
-const PING_REPLAY_PER_PEER: usize = 64;
+/// Answered PINGs remembered to refuse replays. A PING over either limit gets
+/// no answer, so both leave room for honest peers: one that probes all of
+/// [`MAX_CANDIDATES`] addresses every [`PROBE_INTERVAL`] fills about 200
+/// entries, twice that when its clock is a minute ahead.
+const PING_REPLAY_GLOBAL: usize = 16_384;
+const PING_REPLAY_PER_PEER: usize = 512;
 
 /// A competing direct path must be faster than this percentage of the current
 /// one before it is selected. This is the anti-flapping hysteresis.
@@ -287,6 +291,11 @@ impl Bucket {
         self.tokens = (self.tokens - 1.0).max(0.0);
     }
 
+    /// Puts one token back.
+    fn refund(&mut self) {
+        self.tokens = (self.tokens + 1.0).min(self.capacity);
+    }
+
     /// Takes one token if one is available.
     fn allow(&mut self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
@@ -310,11 +319,31 @@ struct SourceEntry {
     generation: u64,
 }
 
-/// Bounded token-bucket table keyed by source address.
+/// Whose messages one bucket counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateSource {
+    /// A sender on the network. Its port is left out: a sender picks that
+    /// freely, and each new one would start with a full burst.
+    Addr(IpAddr),
+    /// A sender the relay named. The relay's own address stands for everyone
+    /// behind it, so one of them could use up the allowance of the others.
+    Relayed(NodeId),
+}
+
+impl RateSource {
+    fn of(source: EndpointAddr, relayed_from: Option<NodeId>) -> Self {
+        match relayed_from {
+            Some(peer) => Self::Relayed(peer),
+            None => Self::Addr(source_prefix(source.ip())),
+        }
+    }
+}
+
+/// Bounded token-bucket table of message sources.
 #[derive(Debug)]
 struct SourceLimiter {
-    entries: HashMap<EndpointAddr, SourceEntry>,
-    order: VecDeque<(u64, EndpointAddr)>,
+    entries: HashMap<RateSource, SourceEntry>,
+    order: VecDeque<(u64, RateSource)>,
     next_generation: u64,
 }
 
@@ -327,7 +356,7 @@ impl SourceLimiter {
         }
     }
 
-    fn allow(&mut self, now: Instant, source: EndpointAddr) -> bool {
+    fn allow(&mut self, now: Instant, source: RateSource) -> bool {
         if !self.entries.contains_key(&source) {
             while self.entries.len() >= MAX_RATE_SOURCES {
                 let Some((generation, oldest)) = self.order.pop_front() else {
@@ -354,6 +383,15 @@ impl SourceLimiter {
         self.entries
             .get_mut(&source)
             .is_some_and(|entry| entry.bucket.allow(now))
+    }
+
+    /// Gives back the token of a message that proved to be genuine. What the
+    /// bucket bounds is the work spent on forged ones; the peers behind one
+    /// address would otherwise use up each other's allowance.
+    fn refund(&mut self, source: RateSource) {
+        if let Some(entry) = self.entries.get_mut(&source) {
+            entry.bucket.refund();
+        }
     }
 }
 
@@ -1210,7 +1248,7 @@ impl DirectPath {
         let mut out = Vec::new();
         match classify(payload.first().copied().unwrap_or(0)) {
             DatagramClass::Ping => self.handle_ping(now, relay, payload, Some(peer), &mut out),
-            DatagramClass::Callme => self.handle_callme(now, relay, peer, payload, &mut out),
+            DatagramClass::Callme => self.handle_callme(now, peer, payload, &mut out),
             // A PONG that travelled through a relay cannot verify a candidate:
             // its source address is the relay, not the candidate it names.
             _ => {}
@@ -2020,16 +2058,17 @@ impl DirectPath {
             self.stats.dropped_framing += 1;
             return;
         };
-        if !self.source_limiter.allow(now, source) {
-            self.stats.dropped_rate_limited += 1;
-            return;
-        }
         if ping.from == self.local || !self.map.contains_key(&ping.from) {
             self.stats.dropped_not_in_map += 1;
             return;
         }
         if relayed_from.is_some_and(|peer| peer != ping.from) {
             self.stats.dropped_unexpected += 1;
+            return;
+        }
+        let rate_source = RateSource::of(source, relayed_from);
+        if !self.source_limiter.allow(now, rate_source) {
+            self.stats.dropped_rate_limited += 1;
             return;
         }
         if ping.to != self.local {
@@ -2094,6 +2133,7 @@ impl DirectPath {
             self.stats.dropped_replayed_ping += 1;
             return;
         }
+        self.source_limiter.refund(rate_source);
 
         // The answer goes back the way the question came, so a relayed PING is
         // answered through the relay and a direct one straight to its source.
@@ -2123,10 +2163,6 @@ impl DirectPath {
             self.stats.dropped_framing += 1;
             return;
         };
-        if !self.source_limiter.allow(now, source) {
-            self.stats.dropped_rate_limited += 1;
-            return;
-        }
         if pong.from == self.local || !self.map.contains_key(&pong.from) {
             self.stats.dropped_not_in_map += 1;
             return;
@@ -2135,26 +2171,32 @@ impl DirectPath {
             self.stats.dropped_not_for_us += 1;
             return;
         }
+        // A PONG answers exactly one PING, sent to exactly this address. Only
+        // that one is worth a signature check, which costs far more than the
+        // datagram did.
+        let Some(position) = self.peers.get(&pong.from).and_then(|state| {
+            state
+                .pending
+                .iter()
+                .position(|probe| probe.tx_id == pong.tx_id && probe.addr == source)
+        }) else {
+            self.stats.dropped_unexpected += 1;
+            return;
+        };
+        let rate_source = RateSource::of(source, None);
+        if !self.source_limiter.allow(now, rate_source) {
+            self.stats.dropped_rate_limited += 1;
+            return;
+        }
         if !verify(pong.from, &pong.signing_bytes(), &pong.sig) {
             self.stats.dropped_bad_signature += 1;
             return;
         }
-
+        self.source_limiter.refund(rate_source);
         let Some(mut state) = self.peers.remove(&pong.from) else {
-            self.stats.dropped_unexpected += 1;
             return;
         };
-        // A PONG answers exactly one PING, sent to exactly this address; it is
-        // single use because the matching probe is removed here.
-        let Some(position) = state
-            .pending
-            .iter()
-            .position(|probe| probe.tx_id == pong.tx_id && probe.addr == source)
-        else {
-            self.store_peer(state);
-            self.stats.dropped_unexpected += 1;
-            return;
-        };
+        // Single use: the matching probe is removed here.
         let probe = state.pending.remove(position);
         if now.saturating_duration_since(probe.sent_at) > Duration::from_secs(PONG_WINDOW_SECS) {
             self.store_peer(state);
@@ -2284,7 +2326,6 @@ impl DirectPath {
     fn handle_callme(
         &mut self,
         now: Instant,
-        relay: EndpointAddr,
         peer: NodeId,
         payload: &[u8],
         out: &mut Vec<Outbound>,
@@ -2293,16 +2334,16 @@ impl DirectPath {
             self.stats.dropped_framing += 1;
             return;
         };
-        if !self.source_limiter.allow(now, relay) {
-            self.stats.dropped_rate_limited += 1;
-            return;
-        }
         if callme.from == self.local || !self.map.contains_key(&callme.from) {
             self.stats.dropped_not_in_map += 1;
             return;
         }
         if callme.from != peer {
             self.stats.dropped_unexpected += 1;
+            return;
+        }
+        if !self.source_limiter.allow(now, RateSource::Relayed(peer)) {
+            self.stats.dropped_rate_limited += 1;
             return;
         }
         if callme.to != self.local {
@@ -2916,12 +2957,13 @@ mod tests {
         let peer = NodeId::from_bytes([7; 32]);
         let other = NodeId::from_bytes([8; 32]);
         assert!(replay.accept(now, soon, peer, transaction(0)));
-        for index in 1..64 {
+        let full = PING_REPLAY_PER_PEER as u16;
+        for index in 1..full {
             assert!(replay.accept(now, later, peer, transaction(index)));
         }
-        assert!(!replay.accept(now, later, peer, transaction(64)));
+        assert!(!replay.accept(now, later, peer, transaction(full)));
         assert!(replay.accept(now, later, other, transaction(0)));
-        assert!(replay.accept(soon, later, peer, transaction(64)));
+        assert!(replay.accept(soon, later, peer, transaction(full)));
         assert!(!replay.accept(soon, later, peer, transaction(1)));
         assert!(replay.accept(later, later + Duration::from_secs(1), peer, transaction(1)));
     }
@@ -2933,14 +2975,15 @@ mod tests {
         let soon = now + Duration::from_secs(1);
         let later = now + Duration::from_secs(61);
         let first = NodeId::from_bytes([0; 32]);
-        for peer in 0..64 {
+        let peers = (PING_REPLAY_GLOBAL / PING_REPLAY_PER_PEER) as u8;
+        for peer in 0..peers {
             let key = NodeId::from_bytes([peer; 32]);
-            for index in 0..64 {
+            for index in 0..PING_REPLAY_PER_PEER as u16 {
                 let expires_at = if peer == 0 && index == 0 { soon } else { later };
                 assert!(replay.accept(now, expires_at, key, transaction(index)));
             }
         }
-        let extra = NodeId::from_bytes([64; 32]);
+        let extra = NodeId::from_bytes([peers; 32]);
         assert!(!replay.accept(now, later, extra, transaction(0)));
         assert!(replay.accept(soon, later, extra, transaction(0)));
         assert!(!replay.accept(soon, later, first, transaction(1)));

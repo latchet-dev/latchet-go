@@ -15,6 +15,8 @@ use latchet_proto::control::{
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
+use latchet_proto::ip::source_prefix;
+use latchet_proto::limits::MAX_REGISTER_FRAME;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
@@ -56,6 +58,12 @@ pub(super) struct Session {
     pub(super) resync: RateLimiter,
     /// Spaces out `list_access_requests` requests from this connection.
     pub(super) list_access_requests: RateLimiter,
+    /// Bounds `set_endpoints` requests from this connection.
+    set_endpoints_limit: RateLimiter,
+    /// Bounds `set_services` requests from this connection.
+    set_services_limit: RateLimiter,
+    /// Bounds `mint_child_key` requests from this connection.
+    mint_child_key_limit: RateLimiter,
     /// Spaces out `set_peer_relay` requests from this connection.
     pub(super) set_peer_relay_limit: RateLimiter,
     /// Spaces out `report_paths` requests from this connection.
@@ -146,6 +154,18 @@ impl Session {
             pings: RateLimiter::new(super::limits::PING_BURST, super::limits::PING_REFILL),
             resync: RateLimiter::new(1, super::limits::NETMAP_RESYNC_INTERVAL),
             list_access_requests: RateLimiter::new(1, super::limits::LIST_ACCESS_REQUESTS_INTERVAL),
+            set_endpoints_limit: RateLimiter::new(
+                super::limits::SET_ENDPOINTS_BURST,
+                super::limits::SET_PUBLICATION_INTERVAL,
+            ),
+            set_services_limit: RateLimiter::new(
+                super::limits::SET_SERVICES_BURST,
+                super::limits::SET_PUBLICATION_INTERVAL,
+            ),
+            mint_child_key_limit: RateLimiter::new(
+                super::limits::MINT_CHILD_KEY_BURST,
+                super::limits::MINT_CHILD_KEY_INTERVAL,
+            ),
             set_peer_relay_limit: RateLimiter::new(2, super::limits::SET_PEER_RELAY_INTERVAL),
             report_paths_limit: RateLimiter::new(1, super::limits::REPORT_PATHS_INTERVAL),
             wake_limit: crate::peer_relay::WakeRateLimiter::default(),
@@ -156,8 +176,21 @@ impl Session {
         }
     }
 
-    async fn read_payload(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+    /// Reads the first frame, the one that has to be `register`.
+    async fn read_register(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         loop {
+            // Nothing is known about the peer yet, so it may only make the
+            // server hold and parse as much as a registration needs.
+            if self
+                .decoder
+                .declared_len()
+                .is_some_and(|len| len > MAX_REGISTER_FRAME)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "registration frame too large",
+                ));
+            }
             if let Some(payload) = self
                 .decoder
                 .next_frame()
@@ -214,7 +247,7 @@ impl<H: Handler> ControlServer<H> {
         pending: &mut PendingRegistration<H>,
     ) -> Result<(), ConnectionError> {
         // The first request must be register and must arrive in time.
-        let first = tokio::time::timeout(self.config.register_deadline, session.read_payload())
+        let first = tokio::time::timeout(self.config.register_deadline, session.read_register())
             .await
             .map_err(|_| ConnectionError::RegisterDeadline)?
             .map_err(ConnectionError::Io)?;
@@ -512,6 +545,7 @@ impl<H: Handler> ControlServer<H> {
     /// its size. A key found current returns its slot, so legitimate churn
     /// behind one NAT address is not charged for it.
     async fn is_current_node(&self, key: NodeKey, ip: std::net::IpAddr) -> bool {
+        let ip = source_prefix(ip);
         {
             let mut map = self.current_misses.lock().unwrap();
             if !count_per_minute(&mut map, ip, super::limits::CURRENT_MISSES_PER_MINUTE) {
@@ -632,9 +666,16 @@ impl<H: Handler> ControlServer<H> {
         }
     }
 
-    fn check_registration_rate(&self, ip: std::net::IpAddr) -> Result<(), ConnectionError> {
+    pub(super) fn check_registration_rate(
+        &self,
+        ip: std::net::IpAddr,
+    ) -> Result<(), ConnectionError> {
         let mut map = self.registration_attempts.lock().unwrap();
-        if count_per_minute(&mut map, ip, self.config.registration_attempts_per_minute) {
+        if count_per_minute(
+            &mut map,
+            source_prefix(ip),
+            self.config.registration_attempts_per_minute,
+        ) {
             Ok(())
         } else {
             Err(ConnectionError::RateLimited)
@@ -749,6 +790,12 @@ impl<H: Handler> ControlServer<H> {
                             session.respond_error(id, error).await?;
                             return Ok(());
                         }
+                        if !session.set_endpoints_limit.try_acquire(Instant::now()) {
+                            session
+                                .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                                .await?;
+                            return Ok(());
+                        }
                         match self.handler.set_endpoints(session.key, params).await {
                             Ok(()) => session.respond(Response::ok(id)).await?,
                             Err(error) => session.respond_error(id, error).await?,
@@ -763,6 +810,12 @@ impl<H: Handler> ControlServer<H> {
                     Ok(params) => {
                         if let Err(error) = params.validate() {
                             session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        if !session.set_services_limit.try_acquire(Instant::now()) {
+                            session
+                                .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                                .await?;
                             return Ok(());
                         }
                         match self.handler.set_services(session.key, params).await {
@@ -808,6 +861,12 @@ impl<H: Handler> ControlServer<H> {
                     Ok(params) => {
                         if let Err(error) = params.validate() {
                             session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        if !session.mint_child_key_limit.try_acquire(Instant::now()) {
+                            session
+                                .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                                .await?;
                             return Ok(());
                         }
                         match self.handler.mint_child_key(session.key, params).await {

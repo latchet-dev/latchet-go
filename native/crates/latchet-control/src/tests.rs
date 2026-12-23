@@ -2221,3 +2221,202 @@ async fn set_peer_relay_returns_unknown_method_on_default_handler_without_closin
         Message::Response(Response::Ok { id: 3, .. })
     ));
 }
+
+#[tokio::test]
+async fn an_unregistered_connection_may_not_announce_a_large_frame() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    // Only the length prefix: the refusal must not wait for the body.
+    client
+        .tls
+        .write_all(&100_000u32.to_be_bytes())
+        .await
+        .unwrap();
+    client.tls.flush().await.unwrap();
+    assert!(matches!(client.next().await, Message::Closed));
+}
+
+#[tokio::test]
+async fn the_largest_register_fits_and_later_frames_may_be_larger() {
+    use latchet_proto::limits;
+
+    // Every string at its limit, every byte of it written as a JSON escape.
+    fn escaped(text: &str) -> String {
+        let body: String = text.bytes().map(|b| format!("\\u{b:04x}")).collect();
+        format!("\"{body}\"")
+    }
+    let signed_grant = limits::MAX_TAGS_PER_NODE * (limits::MAX_TAG_LEN + 1) + 256;
+    let lock = format!(
+        "{{\"grant\":{},\"member\":{}}}",
+        escaped(&"A".repeat((signed_grant + limits::MAX_NODE_NAME_LEN) * 4 / 3)),
+        escaped(&"A".repeat((limits::MAX_NODE_NAME_LEN + 256) * 4 / 3)),
+    );
+    let payload = format!(
+        "{{\"id\":1,\"method\":\"register\",\"params\":{{\"join_secret\":{},\"name\":{},\
+         \"hostname\":{},\"os\":{},\"arch\":{},\"version\":{},\"ephemeral\":false,\
+         \"protocol\":{},\"lock\":{lock}}}}}",
+        escaped(&"A".repeat(limits::MAX_JOIN_SECRET_LEN)),
+        escaped(&"a".repeat(limits::MAX_NODE_NAME_LEN)),
+        escaped(&"h".repeat(limits::MAX_HOSTNAME_LEN)),
+        escaped("linux"),
+        escaped("x86_64"),
+        escaped(&"1".repeat(limits::MAX_CLIENT_VERSION_LEN)),
+        latchet_proto::naming::PROTOCOL_VERSION,
+    );
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.send_raw(payload.as_bytes()).await;
+    match client.next().await {
+        Message::Response(Response::Ok { id: 1, .. }) => {}
+        other => panic!("register failed: {}", describe(other)),
+    }
+    let event = serde_json::json!({
+        "peer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "proto": "tcp", "port": 8000, "result": "denied", "ts": 1_760_000_000u64
+    });
+    let events = serde_json::json!({ "events": vec![event; limits::MAX_EVENTS_PER_BATCH] });
+    client.send(2, Method::ReportEvents, events).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 2, .. })
+    ));
+}
+
+#[test]
+fn one_ipv6_subnet_shares_one_registration_budget() {
+    let identity = Arc::new(Identity::generate().unwrap());
+    let server = ControlServer::new(
+        move || Arc::clone(&identity),
+        Arc::new(TestHandler::default()),
+        Config {
+            registration_attempts_per_minute: 1,
+            ..Config::default()
+        },
+    );
+    let admitted = |text: &str| {
+        server
+            .check_registration_rate(text.parse().expect("address"))
+            .is_ok()
+    };
+    assert!(admitted("2001:db8:1:2::1"));
+    assert!(!admitted("2001:db8:1:2:ffff::9"));
+    assert!(admitted("2001:db8:1:3::1"));
+    assert!(admitted("198.51.100.1"));
+    assert!(!admitted("::ffff:198.51.100.1"));
+}
+
+/// Repeats one request and returns how many were accepted before the first
+/// `rate_limited`, giving up at `attempts`.
+async fn accepted_before_rate_limit(
+    client: &mut Client,
+    method: Method,
+    params: &serde_json::Value,
+    attempts: u64,
+) -> u64 {
+    for n in 0..attempts {
+        client.send(100 + n, method, params.clone()).await;
+        match client.next().await {
+            Message::Response(Response::Ok { .. }) => {}
+            Message::Response(Response::Err { error, .. }) => {
+                assert_eq!(error.code, ErrorCode::RateLimited);
+                return n;
+            }
+            other => panic!("unexpected {}", describe(other)),
+        }
+    }
+    attempts
+}
+
+#[tokio::test]
+async fn set_endpoints_is_rate_limited_after_a_burst() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    let params = serde_json::json!({"candidates": [], "home_relay": null});
+    let accepted = accepted_before_rate_limit(&mut client, Method::SetEndpoints, &params, 20).await;
+    assert!((10..20).contains(&accepted), "{accepted}");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(accepted_before_rate_limit(&mut client, Method::SetEndpoints, &params, 1).await == 1);
+}
+
+#[tokio::test]
+async fn set_services_allows_publishing_every_port_twice_before_it_limits() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    // A node that publishes its ports one by one sends at most two lists for
+    // each of the most ports it may publish.
+    let burst = 2 * latchet_proto::limits::MAX_SERVICES_PER_NODE as u64;
+    let params = serde_json::json!({"services": [{"proto": "tcp", "port": 80}]});
+    let accepted =
+        accepted_before_rate_limit(&mut client, Method::SetServices, &params, burst + 100).await;
+    assert!((burst..burst + 100).contains(&accepted), "{accepted}");
+}
+
+/// True when the server ends the socket within a second.
+async fn refused(socket: &mut TcpStream) -> bool {
+    let mut buffer = [0u8; 1];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), socket.read(&mut buffer)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+#[tokio::test]
+async fn one_source_address_holds_only_its_share_once_places_are_scarce() {
+    let config = Config {
+        max_unregistered: 64,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(TcpStream::connect(server.addr).await.unwrap());
+    }
+    wait_for_pending(&server, 32).await;
+    let mut extra = TcpStream::connect(server.addr).await.unwrap();
+    assert!(refused(&mut extra).await, "the source exceeded its share");
+    // A slot that is given back can be taken again.
+    held.pop();
+    wait_for_pending(&server, 31).await;
+    let mut next = TcpStream::connect(server.addr).await.unwrap();
+    assert!(!refused(&mut next).await);
+}
+
+#[tokio::test]
+async fn a_site_behind_one_address_may_use_the_free_half_of_the_places() {
+    let server = TestServer::start(Config::default()).await;
+    let mut held = Vec::new();
+    for _ in 0..128 {
+        held.push(TcpStream::connect(server.addr).await.unwrap());
+    }
+    wait_for_pending(&server, 128).await;
+    let mut extra = TcpStream::connect(server.addr).await.unwrap();
+    assert!(refused(&mut extra).await, "no room is left for the others");
+}
+
+#[tokio::test]
+async fn mint_child_key_is_rate_limited_after_a_burst() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    let params = serde_json::json!({"tags": ["agent"], "ttl": 60});
+    // As many as one node may ever hold live, at once.
+    let burst = u64::from(latchet_proto::limits::MAX_DELEGATED_CHILDREN);
+    for n in 0..burst + 100 {
+        client
+            .send(100 + n, Method::MintChildKey, params.clone())
+            .await;
+        match client.next().await {
+            Message::Response(Response::Err { error, .. })
+                if error.code == ErrorCode::DelegationDenied => {}
+            Message::Response(Response::Err { error, .. }) => {
+                assert_eq!(error.code, ErrorCode::RateLimited);
+                assert!(n >= burst, "limited after {n}");
+                return;
+            }
+            other => panic!("unexpected {}", describe(other)),
+        }
+    }
+    panic!("never limited");
+}

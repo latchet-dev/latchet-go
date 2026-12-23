@@ -70,6 +70,22 @@ func TestProbeIsAnsweredOnce(t *testing.T) {
 	}
 }
 
+// A peer probes every address it knows for us every few seconds, and a probe is
+// remembered for a minute: the table has to hold all of them.
+func TestPeerProbingEveryAddressIsAlwaysAnswered(t *testing.T) {
+	d, self, peer := known()
+	start := time.Now()
+	for round := range 15 {
+		for i := range maxCandidates {
+			message := pingFrom(peer, self.id, here, unixNow())
+			d.receive(start.Add(time.Duration(round)*probeInterval), there, message.Encode(peer.sign))
+			if out := d.take(); len(out) == 0 || wire.Classify(out[0].data) != wire.ClassPong {
+				t.Fatalf("probe %d of round %d got no answer", i, round)
+			}
+		}
+	}
+}
+
 func TestProbesThatGetNoAnswer(t *testing.T) {
 	d, self, peer := known()
 	stranger := newParty()
@@ -142,6 +158,37 @@ func TestOnlyTheRightAnswerVerifiesAPath(t *testing.T) {
 	d.receive(time.Now(), there, pong.Encode(second.sign))
 	if d.byAddr[there] != peer.id {
 		t.Fatal("an address changed hands")
+	}
+}
+
+func TestSourceAllowance(t *testing.T) {
+	d, self, peer := known()
+	now := time.Now()
+	forged := pingFrom(peer, self.id, here, unixNow())
+	data := forged.Encode(newParty().sign)
+	// A new port, or another address of the same IPv6 host, is not a new source.
+	for port := range 300 {
+		d.receive(now, netip.AddrPortFrom(there.Addr(), uint16(port+1)), data)
+	}
+	if left := d.sources.buckets[sourceOf(there, nil)].tokens; len(d.sources.buckets) != 1 || left >= 1 {
+		t.Fatalf("%d sources, %v messages left", len(d.sources.buckets), left)
+	}
+	one, two := netip.MustParseAddrPort("[2001:db8::1]:1"), netip.MustParseAddrPort("[2001:db8::2]:2")
+	if sourceOf(one, nil) != sourceOf(two, nil) {
+		t.Fatal("one IPv6 network counts as two sources")
+	}
+	// Behind a relay the allowance is the sender's own.
+	noisy := newParty()
+	d.peers[noisy.id] = &peerState{key: noisy.id}
+	message := pingFrom(noisy, self.id, here, unixNow())
+	for range 300 {
+		d.receiveRelayed(now, other, noisy.id, message.Encode(noisy.sign))
+	}
+	d.take()
+	wanted := pingFrom(peer, self.id, here, unixNow())
+	d.receiveRelayed(now, other, peer.id, wanted.Encode(peer.sign))
+	if out := d.take(); len(out) != 1 {
+		t.Fatalf("a probe behind a busy relay led to %v", classes(out))
 	}
 }
 
