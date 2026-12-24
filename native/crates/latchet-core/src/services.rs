@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::node::{Target, UdpDropReason};
+use crate::own_ports::OwnPort;
 use crate::session::{self, PeerInfo, SessionLayer};
 
 /// Largest proxy handshake this proxy reads before answering.
@@ -78,6 +79,9 @@ pub const PROXY_TLV_NODE_NAME: u8 = 0xe0;
 /// TLV type that carries one tag of the peer node, as UTF-8.
 #[cfg(feature = "daemon")]
 pub const PROXY_TLV_TAG: u8 = 0xe1;
+/// TLV type that marks a peer node of another network, with the value `0x01`.
+#[cfg(feature = "daemon")]
+pub const PROXY_TLV_SHARED: u8 = 0xe2;
 /// Fixed part of a PROXY v2 header: signature, version and command, family,
 /// length, and the IPv6 address and port quadruple.
 #[cfg(feature = "daemon")]
@@ -246,7 +250,6 @@ impl Services {
         let task = tokio::spawn(expose_loop(
             services,
             listener,
-            port,
             options,
             shutdown_rx.clone(),
         ));
@@ -271,6 +274,23 @@ impl Services {
         }
     }
 
+    /// Forwards every port without a listener of its own to the same port of the
+    /// loopback interface, for a listener from [`SessionLayer::listen_any_tcp`].
+    #[cfg(feature = "daemon")]
+    pub(crate) fn expose_all_tcp(
+        self: &Arc<Self>,
+        listener: session::TcpListener,
+    ) -> ExposeAllHandle {
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(expose_loop(
+            self.clone(),
+            listener,
+            ExposeOptions::default(),
+            shutdown_rx,
+        ));
+        ExposeAllHandle { shutdown, task }
+    }
+
     /// Listens on a local address and forwards every connection into the network.
     ///
     /// The returned handle stops new connections when it is dropped; connections
@@ -287,17 +307,23 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
+        let named = OwnPort::claim(listen.port());
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
+        let own = (named, OwnPort::claim(local.port()));
         self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(forward_loop(
+        let accepting = forward_loop(
             self.host.clone(),
             listener,
             target.into(),
             port,
             shutdown_rx,
-        ));
+        );
+        let task = tokio::spawn(async move {
+            let _own = own;
+            accepting.await;
+        });
         Ok(ForwardHandle {
             local,
             shutdown,
@@ -324,18 +350,17 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
+        let named = OwnPort::claim(listen.port());
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
+        let own = (named, OwnPort::claim(local.port()));
         let session = self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(forward_loop_via(
-            session,
-            listener,
-            router,
-            target,
-            port,
-            shutdown_rx,
-        ));
+        let accepting = forward_loop_via(session, listener, router, target, port, shutdown_rx);
+        let task = tokio::spawn(async move {
+            let _own = own;
+            accepting.await;
+        });
         Ok(ForwardHandle {
             local,
             shutdown,
@@ -404,6 +429,7 @@ impl Services {
                 "The proxy token is not one this node generated.",
             ));
         }
+        let named = OwnPort::claim(port);
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|error| {
@@ -419,6 +445,7 @@ impl Services {
             .local_addr()
             .map_err(|error| local_io_error("read the loopback proxy address", error))?
             .port();
+        let own = (named, OwnPort::claim(port));
         let token = Arc::new(match token {
             Some(token) => token,
             None => random_token()?,
@@ -426,13 +453,11 @@ impl Services {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let services = self.clone();
         let access = Arc::new(ProxyAccess::Token(token.clone()));
-        let task = tokio::spawn(proxy_loop(
-            services,
-            listener,
-            access,
-            PROXY_TUNNELS,
-            shutdown_rx,
-        ));
+        let accepting = proxy_loop(services, listener, access, PROXY_TUNNELS, shutdown_rx);
+        let task = tokio::spawn(async move {
+            let _own = own;
+            accepting.await;
+        });
         // The token appears as both the user name and the password because that
         // is the form every HTTP and SOCKS5 client forwards as credentials. A
         // token in the path would never reach the proxy: clients drop it.
@@ -640,6 +665,34 @@ impl Drop for ExposeHandle {
     }
 }
 
+/// Every local TCP port of this node, published to the peers its policy allows.
+///
+/// Dropping the handle stops new connections; established ones continue until
+/// either side closes them.
+#[cfg(feature = "daemon")]
+#[derive(Debug)]
+pub struct ExposeAllHandle {
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+#[cfg(feature = "daemon")]
+impl ExposeAllHandle {
+    /// Whether peers may reach this port through the handle: not the ports this
+    /// node's own forwards and proxies listen on.
+    pub fn covers(&self, port: u16) -> bool {
+        !crate::own_ports::is_own(port)
+    }
+}
+
+#[cfg(feature = "daemon")]
+impl Drop for ExposeAllHandle {
+    fn drop(&mut self) {
+        self.shutdown.send_replace(true);
+        self.task.abort();
+    }
+}
+
 /// A local TCP port that forwards into the network.
 ///
 /// Dropping the handle stops new connections; established ones continue until
@@ -792,7 +845,8 @@ impl Drop for ProxyUrl {
 /// The header names the peer as the source and this node as the destination.
 /// The source port is zero: a session stream is not a TCP connection, so the
 /// peer has no source port to report. The destination port is the overlay port
-/// the peer dialled. The node name and every tag follow as TLVs.
+/// the peer dialled. The node name and every tag follow as TLVs, and a mark
+/// when the peer is a node of another network.
 #[cfg(feature = "daemon")]
 pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> Vec<u8> {
     let mut tlvs = Vec::with_capacity(8 + 2 * peer.name.as_str().len());
@@ -803,6 +857,9 @@ pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> 
     );
     for tag in &peer.tags {
         push_tlv(&mut tlvs, PROXY_TLV_TAG, tag.as_str().as_bytes());
+    }
+    if peer.shared {
+        push_tlv(&mut tlvs, PROXY_TLV_SHARED, &[1]);
     }
     let address_length = 36 + tlvs.len();
     // The length field is 16 bits and the TLV set is bounded by the node name
@@ -912,8 +969,6 @@ async fn probe_loop(
 async fn expose_loop(
     services: Arc<Services>,
     mut listener: session::TcpListener,
-    port: u16,
-
     options: ExposeOptions,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -921,7 +976,7 @@ async fn expose_loop(
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept_backend() => {
-                let (stream, peer, (backend, permit)) = match accepted {
+                let (stream, peer, port, (backend, permit)) = match accepted {
                     Ok(accepted) => accepted,
                     Err(_) => return,
                 };
@@ -2117,6 +2172,7 @@ mod tests {
                 .map(|tag| Tag::parse(tag).expect("tag"))
                 .collect(),
             ip6,
+            shared: false,
         }
     }
 
@@ -2202,6 +2258,17 @@ mod tests {
             &[0xe0, 0, 4, b'e', b'd', b'g', b'e']
         );
         assert_eq!(parse_proxy_v2(&header).tlvs.len(), 1);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_peer_of_another_network_is_marked() {
+        let mut peer = peer("app-lab", &[], v6(9));
+        peer.shared = true;
+        assert_eq!(
+            parse_proxy_v2(&proxy_v2_header(&peer, v6(5), 443)).tlvs,
+            vec![(0xe0, b"app-lab".to_vec()), (0xe2, vec![1])]
+        );
     }
 
     #[cfg(feature = "daemon")]

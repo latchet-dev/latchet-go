@@ -20,6 +20,7 @@ use latchet_proto::limits::{
 };
 use latchet_proto::policy::{PolicyDocument, PortSpec, Selector};
 
+use crate::engine::refuse_router_as_source;
 use crate::model::{NodeIndex, NodeInfo, PolicyLimits, PolicyWarning, Validation, GATEWAY_TAG};
 use crate::PolicyError;
 
@@ -61,12 +62,42 @@ fn validate(
     document.validate_with_ingress_port_range(limits.ingress_port_min, limits.ingress_port_max)?;
     let mut warnings = Vec::new();
     let mut used_tags: BTreeSet<String> = BTreeSet::new();
+    validate_shared(document, &index, limits)?;
     validate_rules(document, &index, &mut used_tags)?;
     validate_tests(document, &index, &mut used_tags)?;
     validate_routes(document, &index, &mut used_tags)?;
     validate_endpoints(document, &index, limits, now_unix, expiry, &mut warnings)?;
     validate_tags(&index, &used_tags, &mut warnings);
     Ok(Validation { warnings })
+}
+
+/// Rejects a `shared:` name that no share of this network ever had, which is a
+/// typo. The wire validation already limits where the selector may appear.
+fn validate_shared(
+    document: &PolicyDocument,
+    index: &NodeIndex<'_>,
+    limits: &PolicyLimits,
+) -> Result<(), PolicyError> {
+    let rules = document
+        .rules
+        .iter()
+        .enumerate()
+        .flat_map(|(at, rule)| rule.dst.iter().map(move |selector| ("rule", at, selector)));
+    let tests = document
+        .tests
+        .iter()
+        .enumerate()
+        .map(|(at, test)| ("test", at, &test.dst));
+    for (place, at, selector) in rules.chain(tests) {
+        if let Selector::Shared(name) = selector {
+            if index.by_shared_name(name).is_none() && !limits.inactive_shares.contains(name) {
+                return Err(PolicyError::invalid(format!(
+                    "{place} {at} dst selector {selector} names no machine that was shared into this network"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_rules(
@@ -154,9 +185,9 @@ fn validate_tests(
     Ok(())
 }
 
-/// Validates the routes: the router must be a registered node with the router
-/// tag, every selector must name a real node, and a route must not send a node
-/// through itself or reuse a name.
+/// Validates the routes: the routers must be registered nodes, every selector
+/// must name a real node, and a route must not name its own router as a source
+/// or reuse a name.
 fn validate_routes(
     document: &PolicyDocument,
     index: &NodeIndex<'_>,
@@ -242,16 +273,7 @@ fn validate_routes(
                 )));
             }
         }
-        let sources = index.resolve_rule(&route.src)?;
-        if let Some(router) = routers
-            .iter()
-            .find(|router| sources.iter().any(|node| node.id == router.id))
-        {
-            return Err(PolicyError::invalid(format!(
-                "route {} would route node {} through itself",
-                route.name, router.name
-            )));
-        }
+        refuse_router_as_source(route, &routers)?;
     }
     Ok(())
 }
@@ -274,7 +296,7 @@ fn check_route_selector(
         Selector::Tag(tag) => {
             used_tags.insert(tag.to_string());
         }
-        Selector::Any => {}
+        Selector::Any | Selector::Shared(_) => {}
     }
     Ok(())
 }
@@ -423,7 +445,7 @@ fn check_selector(
         Selector::Tag(tag) => {
             used_tags.insert(tag.as_str().to_owned());
         }
-        Selector::Any => {}
+        Selector::Any | Selector::Shared(_) => {}
     }
     Ok(())
 }
@@ -446,7 +468,7 @@ fn check_test_selector(
         Selector::Tag(tag) => {
             used_tags.insert(tag.as_str().to_owned());
         }
-        Selector::Any => {}
+        Selector::Any | Selector::Shared(_) => {}
     }
     Ok(())
 }

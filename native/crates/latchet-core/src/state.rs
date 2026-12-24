@@ -317,6 +317,10 @@ pub struct NodePreferences {
     /// to `true` for compatibility with 0.2.x `node-config.json` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<bool>,
+    /// The daemon sends this machine's traffic through an exit node when an
+    /// approved route offers one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exit_node: bool,
 }
 
 impl NodePreferences {
@@ -769,7 +773,16 @@ pub struct ActiveSdkProcess {
 /// SDK process on the same directory.
 #[derive(Debug)]
 pub struct SdkProcessLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for SdkProcessLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a child process the application is
+        // just starting holds a copy of it, and with it the lock, until it runs
+        // its program.
+        let _ = self.file.unlock();
+    }
 }
 
 #[cfg(feature = "daemon")]
@@ -805,7 +818,7 @@ pub(crate) fn lock_sdk_directory(directory: &Path) -> Result<SdkProcessLock, Err
     })?;
     let line = format!("{{\"pid\":{}}}\n", std::process::id());
     let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
-    Ok(SdkProcessLock { _file: file })
+    Ok(SdkProcessLock { file })
 }
 
 /// Reports an embedded SDK process currently holding `state_dir`, or `None`
@@ -1236,6 +1249,7 @@ mod tests {
             local_block: Some("198.19.0.0".parse().expect("block")),
             local_addr_seed: Some([0xab; 16]),
             relay: Some(false),
+            exit_node: true,
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);
@@ -1566,8 +1580,12 @@ mod tests {
         let active = active_sdk_process(&path).expect("active SDK lock detected");
         assert_eq!(active.pid, Some(std::process::id()));
 
+        // A second handle to the same open file stands for the copy a child
+        // process inherits.
+        let inherited = held.file.try_clone().expect("copy of the lock file");
         drop(held);
         assert_eq!(active_sdk_process(&path), None);
+        drop(inherited);
 
         // Unlocked lock/pid files left over from a crash must not report an active process.
         fs::write(path.join(SDK_LOCK_FILE), "").expect("write stale lock");

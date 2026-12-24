@@ -886,6 +886,7 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     checks.extend(route_checks(&inputs.snapshot, mapped));
     checks.extend(access_checks(&inputs.snapshot));
     checks.extend(tun_checks(&inputs.snapshot));
+    checks.extend(exit_node_check(&inputs.snapshot));
     checks.extend(dns_checks(&inputs.snapshot));
     for check in &mut checks {
         if check.hint == ErrorCode::Timeout.hint() {
@@ -2040,6 +2041,23 @@ fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
     checks
 }
 
+/// Whether the exit node carries this machine's traffic, while it is asked to.
+fn exit_node_check(snapshot: &DoctorSnapshot) -> Option<Check> {
+    let exit = snapshot.status.exit_node.as_ref()?;
+    let line = format!("Exit node: {}", exit.status_line()?);
+    Some(if exit.state == "active" {
+        Check::ok("exit-node", format!("{line}."))
+    } else {
+        Check::warn(
+            "exit-node",
+            line,
+            String::from(
+                "Fix the reason given, or run latchet set exit-node off to use this machine's own connection.",
+            ),
+        )
+    })
+}
+
 /// The TUN address conflict checks.
 ///
 /// With TUN mode running the daemon's live findings are reported; without it the
@@ -2491,7 +2509,9 @@ mod tests {
             control,
             map_version: 3,
             peers,
+            shared_peers: 0,
             published: 0,
+            all_tcp: false,
             state_dir: String::from("/tmp/state"),
             socket: String::from("/tmp/state/daemon.sock"),
             started_unix: 0,
@@ -2502,6 +2522,7 @@ mod tests {
             saved: Default::default(),
             settings: None,
             peer_relay: None,
+            exit_node: None,
         }
     }
 
@@ -2522,6 +2543,7 @@ mod tests {
             ip6: String::from("fd88:833a:6602::6"),
             tun_addr: None,
             tags: Vec::new(),
+            shared: false,
             online: true,
             paused: false,
             path: path.map(str::to_owned),
@@ -3409,6 +3431,7 @@ mod tests {
                 ip6: String::from("fd88:833a:6602::2"),
                 tun_addr: None,
                 tags: vec![String::from("dev")],
+                shared: false,
                 online: true,
                 paused: false,
                 path: Some(String::from("relay:r1")),
@@ -3535,6 +3558,7 @@ mod tests {
                 ip6: format!("fd88:833a:6602::{:x}", i + 1),
                 tun_addr: None,
                 tags: Vec::new(),
+                shared: false,
                 online: true,
                 paused: false,
                 path: Some(String::from("direct")),

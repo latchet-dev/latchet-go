@@ -61,14 +61,16 @@ use latchet_proto::varint;
 use quinn::{RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::foreign::ForeignPeers;
 use crate::node::UdpDropReason;
 #[cfg(feature = "router")]
 use crate::routes::{self as router, RoutePlan, SourceLimiter};
+use crate::runtime::boxed;
 use crate::tls::{Identity, NodeKey, PeerFilter};
 use crate::transport::udp::PeerSocket;
 use crate::transport::{PeerConn, Transport, TransportError};
@@ -560,6 +562,9 @@ pub struct PeerInfo {
     pub tags: Vec<Tag>,
     /// The peer's overlay IPv6 address.
     pub ip6: std::net::Ipv6Addr,
+    /// True when the peer is a node of another network that this node is
+    /// shared with. Its name says which one, but only this member proves it.
+    pub shared: bool,
 }
 
 impl PeerInfo {
@@ -569,6 +574,7 @@ impl PeerInfo {
             name: peer.name.clone(),
             tags: peer.tags.clone(),
             ip6: peer.ip6,
+            shared: peer.shared,
         }
     }
 }
@@ -1069,6 +1075,7 @@ pub(crate) struct ConnectionState {
     udp_flows: Mutex<UdpFlows>,
     udp_tx: Mutex<()>,
     udp_receive_budget: Arc<Semaphore>,
+    udp_flush: mpsc::Sender<oneshot::Sender<()>>,
     udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
     peer: Option<NodeId>,
     next_flow_id: AtomicU64,
@@ -1109,11 +1116,12 @@ impl Drop for DialGuard {
 impl ConnectionState {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with_udp_reporter(None, Arc::default())
+        Self::with_udp_reporter(None, Arc::default(), mpsc::channel(1).0)
     }
     fn with_udp_reporter(
         peer: Option<NodeId>,
         udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
+        udp_flush: mpsc::Sender<oneshot::Sender<()>>,
     ) -> Self {
         Self {
             stale: AtomicBool::new(false),
@@ -1123,6 +1131,7 @@ impl ConnectionState {
             udp_flows: Mutex::new(UdpFlows::default()),
             udp_tx: Mutex::new(()),
             udp_receive_budget: Arc::new(Semaphore::new(MAX_QUEUED_UDP_BYTES)),
+            udp_flush,
             udp_drop_reporter,
             peer,
             next_flow_id: AtomicU64::new(0),
@@ -1195,6 +1204,19 @@ impl ConnectionState {
             assembly: RxFlow::default(),
         });
         true
+    }
+
+    /// Waits until the connection task has routed every datagram QUIC already
+    /// received.
+    ///
+    /// The end of an association wakes another task than the datagrams that
+    /// arrived before it, so releasing the flow at once can discard them.
+    async fn flush_datagrams(&self) {
+        let (done, flushed) = oneshot::channel();
+        if self.udp_flush.send(done).await.is_ok() {
+            // An error means the request was served or the connection ended.
+            let _ = flushed.await;
+        }
     }
 
     fn remove_flow(&self, dialed: bool, flow_id: u64) {
@@ -1297,6 +1319,11 @@ struct ConnEntry {
     keepalive: JoinHandle<()>,
 }
 
+/// The listener table key of the listener that serves every port without its own.
+/// No peer can ask for port 0: the stream header does not decode.
+#[cfg(feature = "daemon")]
+const ANY_PORT: u16 = 0;
+
 #[derive(Debug)]
 struct TcpSlot {
     backend: Option<(crate::services::LocalTarget, Arc<Semaphore>)>,
@@ -1311,6 +1338,8 @@ struct UdpSlot {
 }
 
 struct IncomingTcp {
+    /// The port the peer asked for.
+    port: u16,
     backend: Option<(tokio::net::TcpStream, OwnedSemaphorePermit)>,
     stream: TcpStream,
     peer: PeerInfo,
@@ -1343,7 +1372,7 @@ impl EventSink {
             wake,
             receiver: Mutex::new(Some(rx)),
         });
-        let forwarder = runtime.spawn(forward_events(sink.clone(), tx));
+        let forwarder = runtime.spawn(boxed(forward_events(sink.clone(), tx)));
         (sink, forwarder)
     }
 
@@ -1463,6 +1492,9 @@ struct NetmapView {
     current: RwLock<Option<Arc<Netmap>>>,
     version: AtomicU64,
     admission: Option<Arc<SessionAdmission>>,
+    /// Refuses the peers of other networks once their time is over, which the
+    /// map itself shows a moment later.
+    foreign: Option<Arc<ForeignPeers>>,
     /// Sends every applied version, so a dial can wait for a map to land.
     changed: watch::Sender<u64>,
 }
@@ -1473,6 +1505,7 @@ impl Default for NetmapView {
             current: RwLock::new(None),
             version: AtomicU64::new(0),
             admission: None,
+            foreign: None,
             changed: watch::channel(0).0,
         }
     }
@@ -1502,10 +1535,9 @@ impl NetmapView {
 
     /// The peer entry and its public identity, both from one map snapshot.
     fn peer_with_info(&self, key: &NodeKey) -> Option<(Peer, PeerInfo)> {
-        let map = self.current()?;
-        let peer = map.peers.iter().find(|peer| peer.key.as_bytes() == key)?;
-        let info = PeerInfo::from_peer(peer);
-        Some((peer.clone(), info))
+        let peer = self.peer(key)?;
+        let info = PeerInfo::from_peer(&peer);
+        Some((peer, info))
     }
 
     fn peer(&self, key: &NodeKey) -> Option<Peer> {
@@ -1513,7 +1545,25 @@ impl NetmapView {
             .peers
             .iter()
             .find(|peer| peer.key.as_bytes() == key)
+            .filter(|peer| {
+                !self
+                    .foreign
+                    .as_ref()
+                    .is_some_and(|foreign| foreign.refuses(peer))
+            })
             .cloned()
+    }
+
+    /// True for a map that changes nothing. Foreign peers are dropped, and may
+    /// come back, without a new version.
+    fn is_repeated(&self, map: &Netmap) -> bool {
+        let version = self.version();
+        let foreign = |map: &Netmap| map.peers.iter().filter(|peer| peer.shared).count();
+        map.version < version
+            || (map.version == version
+                && self
+                    .current()
+                    .is_none_or(|current| foreign(&current) == foreign(map)))
     }
 
     fn store(&self, map: Arc<Netmap>) {
@@ -1758,7 +1808,7 @@ impl SessionLayer {
         netmap_rx: watch::Receiver<Arc<Netmap>>,
         plane: Option<Arc<crate::dataplane::DataPlane>>,
     ) -> Result<Arc<Self>, SessionError> {
-        Self::new_on_with_admission(identity, socket, netmap_rx, plane, None)
+        Self::new_on_with_admission(identity, socket, netmap_rx, plane, None, None)
     }
 
     pub(crate) fn new_on_with_admission(
@@ -1767,9 +1817,11 @@ impl SessionLayer {
         netmap_rx: watch::Receiver<Arc<Netmap>>,
         plane: Option<Arc<crate::dataplane::DataPlane>>,
         admission: Option<Arc<SessionAdmission>>,
+        foreign: Option<Arc<ForeignPeers>>,
     ) -> Result<Arc<Self>, SessionError> {
         let view = Arc::new(NetmapView {
             admission,
+            foreign,
             ..NetmapView::default()
         });
         let allowed: Arc<dyn PeerFilter> = view.clone();
@@ -1910,6 +1962,13 @@ impl SessionLayer {
         target: crate::services::LocalTarget,
     ) -> Result<TcpListener, SessionError> {
         self.inner.listen_tcp(port, Some(target))
+    }
+
+    /// Publish every TCP port of the loopback interface that has no listener of
+    /// its own. The policy still decides who may reach which port.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn listen_any_tcp(&self) -> Result<TcpListener, SessionError> {
+        self.inner.listen_any_tcp()
     }
 
     /// Publish a UDP port on this node.
@@ -2081,7 +2140,7 @@ impl SessionLayer {
     ///
     /// Fails locally without opening a stream when no route for `router`
     /// permits `icmp` to `target`.
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     pub async fn icmp_echo_via(
         &self,
         router: NodeId,
@@ -2103,7 +2162,7 @@ impl SessionLayer {
     }
 
     /// Sends one routed ICMP echo or TTL-limited traceroute probe through `router`.
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     pub async fn icmp_probe_via(
         &self,
         router: NodeId,
@@ -2368,7 +2427,7 @@ impl Inner {
 
     fn apply_netmap(&self, netmap: &Arc<Netmap>) -> Result<(), SessionError> {
         netmap.validate()?;
-        if netmap.version <= self.netmap.version() {
+        if self.netmap.is_repeated(netmap) {
             // Older and repeated maps change nothing; a duplicate must not
             // re-run enforcement.
             return Ok(());
@@ -2435,13 +2494,13 @@ impl Inner {
                 .into_iter()
                 .filter(|stream| Arc::ptr_eq(&stream.connection, &entry.state))
                 .collect();
-            drop(self.spawn_on_plane(async move {
+            drop(self.spawn_on_plane(boxed(async move {
                 tokio::time::sleep(DEPARTED_PEER_GRACE).await;
                 for stream in streams {
                     stream.revoke(StreamFailure::Unreachable);
                 }
                 conn.close(CLOSE_PEER_UNKNOWN, b"");
-            }));
+            })));
         }
 
         // Drop cached connections to peers that paused so later dials fail
@@ -2577,6 +2636,44 @@ impl Inner {
 
     // ------------------------------------------------------------- listening
 
+    /// The listener that serves a port: its own one, or else the one that
+    /// publishes every port. The first member is its key in the table.
+    #[allow(clippy::type_complexity)]
+    fn tcp_slot(
+        &self,
+        port: u16,
+    ) -> Option<(
+        u16,
+        mpsc::Sender<IncomingTcp>,
+        Option<(crate::services::LocalTarget, Arc<Semaphore>)>,
+    )> {
+        let listeners = lock(&self.tcp_listeners);
+        if let Some(slot) = listeners.get(&port) {
+            return Some((port, slot.tx.clone(), slot.backend.clone()));
+        }
+        #[cfg(feature = "daemon")]
+        if let Some(slot) = listeners.get(&ANY_PORT) {
+            if crate::own_ports::is_own(port) {
+                return None;
+            }
+            let (_, permits) = slot.backend.as_ref()?;
+            let target = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into();
+            return Some((
+                ANY_PORT,
+                slot.tx.clone(),
+                Some((target, Arc::clone(permits))),
+            ));
+        }
+        None
+    }
+
+    /// Publishes every TCP port that has no listener of its own.
+    #[cfg(feature = "daemon")]
+    fn listen_any_tcp(self: &Arc<Self>) -> Result<TcpListener, SessionError> {
+        let target = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, ANY_PORT));
+        self.register_tcp(ANY_PORT, Some(target.into()))
+    }
+
     fn listen_tcp(
         self: &Arc<Self>,
         port: u16,
@@ -2585,6 +2682,14 @@ impl Inner {
         if port == 0 {
             return Err(SessionError::InvalidPort);
         }
+        self.register_tcp(port, target)
+    }
+
+    fn register_tcp(
+        self: &Arc<Self>,
+        port: u16,
+        target: Option<crate::services::LocalTarget>,
+    ) -> Result<TcpListener, SessionError> {
         let (tx, incoming) = mpsc::channel(LISTENER_QUEUE);
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         {
@@ -2719,12 +2824,14 @@ impl Inner {
             }
         }
         let replaced = connections.remove(&peer);
+        let (udp_flush, flushes) = mpsc::channel(1);
         let state = Arc::new(ConnectionState::with_udp_reporter(
             Some(NodeId::from_bytes(peer)),
             self.udp_drop_reporter.clone(),
+            udp_flush,
         ));
         let keepalive = self.spawn_keepalive(conn.clone(), state.clone());
-        let task = self.spawn_connection_task(conn.clone(), state.clone());
+        let task = self.spawn_connection_task(conn.clone(), state.clone(), flushes);
         connections.insert(
             peer,
             ConnEntry {
@@ -2750,9 +2857,10 @@ impl Inner {
         self: &Arc<Self>,
         conn: PeerConn,
         state: Arc<ConnectionState>,
+        flushes: mpsc::Receiver<oneshot::Sender<()>>,
     ) -> JoinHandle<()> {
         let inner = self.clone();
-        self.spawn_on_plane(async move { inner.connection_task(conn, state).await })
+        self.spawn_on_plane(async move { inner.connection_task(conn, state, flushes).await })
     }
 
     /// Runs a session task on the layer's data plane when there is one,
@@ -2785,10 +2893,16 @@ impl Inner {
     /// The keepalive runs in its own task on purpose: awaiting a PING echo here
     /// would stop this task from accepting streams, and if both peers did that at
     /// the same moment neither would ever answer the other's PING.
-    async fn connection_task(self: Arc<Self>, conn: PeerConn, state: Arc<ConnectionState>) {
+    async fn connection_task(
+        self: Arc<Self>,
+        conn: PeerConn,
+        state: Arc<ConnectionState>,
+        mut flushes: mpsc::Receiver<oneshot::Sender<()>>,
+    ) {
         let peer = conn.peer();
         let datagrams = conn.max_datagram_size().is_some();
         let mut deadline = None;
+        let mut flush = None;
         loop {
             if self.refuses_new_work() || state.closed.load(Ordering::Acquire) {
                 break;
@@ -2822,6 +2936,10 @@ impl Inner {
                         break;
                     }
                 },
+                // Answered one pass after it was taken: a datagram may have
+                // arrived between finding none above and taking the request.
+                _ = std::future::ready(()), if flush.is_some() => flush = None,
+                request = flushes.recv() => flush = request,
             }
         }
         state.closed.store(true, Ordering::Release);
@@ -2889,7 +3007,7 @@ impl Inner {
         state: Arc<ConnectionState>,
     ) -> JoinHandle<()> {
         let inner = self.clone();
-        self.spawn_on_plane(async move {
+        self.spawn_on_plane(boxed(async move {
             let peer = conn.peer();
             let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2958,7 +3076,7 @@ impl Inner {
                 conn.close(CLOSE_NO_ERROR, b"");
                 return;
             }
-        })
+        }))
     }
 
     /// Atomically marks and removes an idle connection before closing it so a
@@ -3119,14 +3237,14 @@ impl Inner {
                     rounds.insert(peer, round.clone());
                     let inner = self.clone();
                     let deadline = called + DIAL_TIMEOUT;
-                    drop(self.spawn_on_plane(async move {
+                    drop(self.spawn_on_plane(boxed(async move {
                         let result = inner.dial_round(peer, deadline).await;
                         let mut rounds = lock(&inner.dial_rounds);
                         rounds.remove(&peer);
                         crate::shrink_map_if_sparse(&mut rounds, 16);
                         drop(rounds);
                         publish.send_replace(Some(result.map_err(Arc::new)));
-                    }));
+                    })));
                     round
                 }
             }
@@ -3908,7 +4026,7 @@ impl Inner {
         ping(&conn).await
     }
 
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     async fn icmp_probe_via(
         self: &Arc<Self>,
         router_node: NodeId,
@@ -3925,7 +4043,7 @@ impl Inner {
         .await
     }
 
-    #[cfg(feature = "daemon")]
+    #[cfg(feature = "routed-icmp")]
     async fn icmp_probe_via_one(
         self: &Arc<Self>,
         router_node: NodeId,
@@ -4174,10 +4292,7 @@ impl Inner {
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
             return;
         }
-        let slot = lock(&self.tcp_listeners)
-            .get(&port)
-            .map(|slot| (slot.tx.clone(), slot.backend.clone()));
-        let Some((tx, backend)) = slot else {
+        let Some((slot_port, tx, backend)) = self.tcp_slot(port) else {
             self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
             return;
@@ -4227,9 +4342,16 @@ impl Inner {
         }
         // The publication may have been withdrawn or replaced while connecting.
         let published = lock(&self.tcp_listeners)
-            .get(&port)
+            .get(&slot_port)
             .is_some_and(|slot| slot.tx.same_channel(&tx));
+        // With every port published, a port nothing listens on is answered like
+        // any unpublished port, and so is one this process took for itself while
+        // the connection was being made.
+        #[cfg(feature = "daemon")]
+        let published = published
+            && (slot_port != ANY_PORT || (backend.is_some() && !crate::own_ports::is_own(port)));
         if !published || tx.is_closed() {
+            self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
             return;
         }
@@ -4248,6 +4370,7 @@ impl Inner {
         }
         self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Allowed);
         permit.send(IncomingTcp {
+            port,
             backend,
             stream: TcpStream::new(shared, send, recv, self.spawner()),
             peer: peer_info,
@@ -4837,6 +4960,11 @@ async fn connect_backend(
         .await
         .ok()?
         .ok()?;
+    // A loopback connection to a free port can pick that port as its own source
+    // and reach itself, which looks like a service that echoes.
+    if socket.local_addr().ok()? == socket.peer_addr().ok()? {
+        return None;
+    }
     Some((socket, capacity))
 }
 
@@ -4858,6 +4986,7 @@ impl TcpListener {
         (
             TcpStream,
             PeerInfo,
+            u16,
             (tokio::net::TcpStream, OwnedSemaphorePermit),
         ),
         SessionError,
@@ -4879,7 +5008,7 @@ impl TcpListener {
                     backend
                 }
             };
-            return Ok((incoming.stream, incoming.peer, backend));
+            return Ok((incoming.stream, incoming.peer, incoming.port, backend));
         }
     }
 
@@ -5239,10 +5368,17 @@ impl UdpAssociation {
         }
         let mut cancel = self.shared.cancel.subscribe();
         let mut incoming = self.incoming.lock().await;
-        tokio::select! {
-            payload = incoming.recv() => payload.map(|packet| packet.payload),
-            _ = cancelled(&mut cancel) => None,
-        }
+        let packet = tokio::select! {
+            packet = incoming.recv() => packet,
+            // The peer may close right after its last datagram. What already
+            // arrived still belongs to the application, unless the
+            // association was revoked or closed here.
+            _ = cancelled(&mut cancel) => match self.shared.failure() {
+                Some(_) => None,
+                None => incoming.try_recv().ok(),
+            },
+        };
+        packet.map(|packet| packet.payload)
     }
 
     /// End the association now; the peer learns that the flow is gone.
@@ -5360,7 +5496,7 @@ impl fmt::Debug for UdpAssociation {
 type Spawn = Arc<dyn Fn(Spawned) -> JoinHandle<()> + Send + Sync>;
 
 /// A session task ready to hand to a spawner.
-type Spawned = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Spawned = crate::runtime::BoxedTask;
 
 /// Decides whether one stream is interactive or bulk from what it recently sent.
 ///
@@ -5472,13 +5608,23 @@ fn spawn_udp_lifetime(
             tokio::select! {
                 biased;
                 _ = cancelled(&mut cancel) => {
-                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    // QUIC writes a reset ahead of queued DATAGRAMs but a FIN
+                    // after them. A reset here would make the peer discard
+                    // what the application sent just before it closed.
+                    if shared.failure() == Some(StreamFailure::Closed) {
+                        let _ = send.finish();
+                    } else {
+                        let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    }
                     let _ = recv.stop(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
                     break;
                 }
                 read = recv.read(&mut discard) => match read {
                     Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        state.flush_datagrams().await;
+                        break;
+                    }
                 },
             }
         }
@@ -5541,7 +5687,13 @@ fn spawn_udp_via(
                 // both end the association.
                 read = recv.read(&mut discard) => match read {
                     Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        state.flush_datagrams().await;
+                        while let Ok(payload) = incoming.try_recv() {
+                            let _ = socket.send(&payload.payload).await;
+                        }
+                        break;
+                    }
                 },
             }
         }
@@ -5858,6 +6010,24 @@ mod tests {
         );
     }
 
+    /// An exit route carries public addresses on its ports and nothing else;
+    /// there is no direct connection to fall back to.
+    #[test]
+    fn an_exit_route_carries_covered_ports_and_refuses_the_rest() {
+        let router = NodeId::from_bytes([2; 32]);
+        let routes = [test_route("exit", router, "0.0.0.0/0")];
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        for proto in [Proto::Tcp, Proto::Udp] {
+            assert_eq!(
+                select_ip_destination(&routes, public, proto, 8080).unwrap(),
+                IpDestination::Router(router)
+            );
+            assert!(select_ip_destination(&routes, public, proto, 53).is_err());
+        }
+        let lan = Ipv4Addr::new(192, 168, 1, 1);
+        assert!(select_ip_destination(&routes, lan, Proto::Tcp, 8080).is_err());
+    }
+
     #[test]
     fn standby_routers_follow_the_named_router_and_never_cross_routes() {
         let ip = Ipv4Addr::new(10, 20, 0, 5);
@@ -6053,6 +6223,14 @@ mod tests {
         let retained = view.peer(key.as_bytes()).unwrap();
         assert!(retained.allow_in.allows(Proto::Tcp, 80));
 
+        // No admission key of this network signed a node of another one.
+        let mut foreign = map.clone();
+        foreign.version += 1;
+        foreign.peers[0].shared = true;
+        let error = verify_locked_netmap(&mut lock, &admission, &mut foreign).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NetmapInvalid);
+        assert!(!PeerFilter::allows(&view, key.as_bytes()));
+
         let mut replacement = map;
         replacement.version += 2;
         verify_locked_netmap(&mut lock, &admission, &mut replacement).unwrap();
@@ -6148,7 +6326,7 @@ mod tests {
     /// limit, so one peer cannot make the node allocate without bound.
     #[tokio::test]
     async fn the_udp_flow_table_is_bounded() {
-        let state = ConnectionState::with_udp_reporter(None, Arc::default());
+        let state = ConnectionState::new();
         let (sender, _receiver) = mpsc::channel(1);
         for flow in 0..MAX_UDP_ASSOCIATIONS as u64 {
             assert!(state.insert_flow(false, flow, sender.clone()));
@@ -6166,7 +6344,11 @@ mod tests {
         let reporter: UdpDropReporter = Arc::new(move |reason, _, _| {
             reported.send(reason).unwrap();
         });
-        let state = ConnectionState::with_udp_reporter(None, Arc::new(OnceLock::from(reporter)));
+        let state = ConnectionState::with_udp_reporter(
+            None,
+            Arc::new(OnceLock::from(reporter)),
+            mpsc::channel(1).0,
+        );
         let (dialed, mut dialed_rx) = mpsc::channel(1);
         let (accepted, mut accepted_rx) = mpsc::channel(1);
         assert!(state.insert_flow(true, 0, dialed));
@@ -6287,6 +6469,7 @@ mod tests {
             ]),
             lock: None,
             offers: Default::default(),
+            shared: false,
         });
         let transport = Arc::new(NeverDialTransport::default());
         let (_tx, rx) = watch::channel(Arc::new(map));

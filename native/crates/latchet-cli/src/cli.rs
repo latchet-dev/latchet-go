@@ -208,10 +208,10 @@ pub struct UpArgs {
     /// it no socket is marked.
     #[arg(long, value_name = "MARK", value_parser = parse_mark)]
     pub bypass_mark: Option<u32>,
-    /// Send this machine's traffic through an exit node (Linux and macOS, needs
-    /// --tun).
+    /// Send this machine's traffic through an exit node, and keep doing so at
+    /// the next start (Linux and macOS, needs TUN mode).
     ///
-    /// Takes effect while an approved route through a router offers
+    /// Same as latchet set exit-node on. Takes effect while an approved route through a router offers
     /// 0.0.0.0/0 to this node. Only traffic that no more specific route of
     /// this machine claims goes there: the local network, other VPNs and the
     /// daemon's own connections keep their path. On Linux the daemon adds two
@@ -279,8 +279,8 @@ pub enum Command {
     /// service is installed and `--state-dir` is omitted, saves the node
     /// identity in that service's state directory and starts the service when
     /// permitted. The service keeps an explicit --relay setting across restarts.
-    /// The service accepts --name, --tun, --dns=auto, --local-proxy, --router,
-    /// --gateway and --relay. Use a separate --state-dir for other up options.
+    /// The service accepts --name, --tun, --exit-node, --dns=auto, --local-proxy,
+    /// --router, --gateway and --relay. Use a separate --state-dir for other up options.
     Login {
         /// Sign-in site to use.
         #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]
@@ -334,19 +334,23 @@ pub enum Command {
     },
     /// Show the routes this node may use, and the router of each.
     Routes,
-    /// Change a setting of this node: router, tun, gateway, local-proxy or relay.
+    /// Change a setting of this node: router, tun, exit-node, gateway, local-proxy or relay.
     ///
     /// A persistent node keeps settings across restarts. On an ephemeral node,
-    /// only router and relay can change at runtime, until the node stops.
-    /// Pass --tun, --gateway or --local-proxy when starting it.
+    /// only router, exit-node and relay can change at runtime, until the node
+    /// stops. Pass --tun, --gateway or --local-proxy when starting it.
     ///
-    /// router and relay switch at once; the others start the node again inside the
-    /// daemon, which takes a few seconds and keeps its identity. tun and
+    /// exit-node sends this machine's traffic through the router of an approved
+    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux and macOS.
+    ///
+    /// router, exit-node and relay switch at once; the others start the node
+    /// again inside the daemon, which takes a few seconds and keeps its
+    /// identity. tun and
     /// gateway need the permission the installer grants with --tun and
     /// --gateway. A setting that the start command or config file declares is
     /// changed there instead.
     Set {
-        /// router, tun, gateway, local-proxy or relay.
+        /// router, tun, exit-node, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
         /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
@@ -503,8 +507,12 @@ pub enum ExposeAction {
     /// number and forwarded to the same port of the local host; either every
     /// port is published or none is. A list takes no --as, and --target is then
     /// only HOST.
+    ///
+    /// The word all publishes every TCP port of this machine, including services
+    /// that listen only on 127.0.0.1 and services started later. The network
+    /// policy still decides who may connect. Stop it with expose del all.
     Add {
-        /// Local port of the service, or a list or range of ports.
+        /// Local port of the service, a list or range of ports, or all.
         #[arg(value_name = "PORTS")]
         ports: String,
         /// Local service as HOST:PORT, the same as --target. Without it the
@@ -530,6 +538,9 @@ pub enum ExposeAction {
         /// tags. A local service that does not read the header will fail on it.
         #[arg(long)]
         proxy_protocol: bool,
+        /// What an unquoted * turns into: the shell passes file names.
+        #[arg(hide = true)]
+        extra: Vec<String>,
     },
     /// List the ports this node publishes; the same as expose with no subcommand.
     #[command(visible_alias = "ls")]
@@ -539,15 +550,19 @@ pub enum ExposeAction {
     /// PORTS is the published port, or a list or range such as 47984,47989 or
     /// 47998-48000. The port is also removed from the saved set, so it does not
     /// come back at the next start. A port declared with --expose or a config
-    /// file is changed there instead.
+    /// file is changed there instead. The word all undoes expose add all and
+    /// leaves ports published on their own as they are.
     #[command(visible_aliases = ["rm", "remove"])]
     Del {
-        /// Published port, or a list or range of ports.
+        /// Published port, a list or range of ports, or all.
         #[arg(value_name = "PORTS")]
         ports: String,
         /// The ports are UDP ports.
         #[arg(long)]
         udp: bool,
+        /// What an unquoted * turns into: the shell passes file names.
+        #[arg(hide = true)]
+        extra: Vec<String>,
     },
 }
 
@@ -966,21 +981,8 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         ..
     } = args;
     let (tun, tun_userspace) = (*tun, *tun_userspace);
-    if *exit_node && !sys::tun_bridge::exit_available() {
-        return Err(ErrorObject::new(
-            ErrorCode::Unsupported,
-            "--exit-node is only available on Linux and macOS.",
-        )
-        .with_hint(
-            "Start the daemon without --exit-node, or reach the exit node through latchet proxy.",
-        ));
-    }
-    if *exit_node && !tun {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            "--exit-node needs --tun: the traffic goes to the exit node through the TUN device.",
-        )
-        .with_hint("Start the daemon with --tun --exit-node."));
+    if *exit_node {
+        crate::daemon::settings::exit_node_supported()?;
     }
     let dns_listen = *dns_listen;
     if (dns.is_some() || dns_listen.is_some()) && !tun {
@@ -1384,8 +1386,23 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     target,
                     udp,
                     proxy_protocol,
+                    extra,
                 }),
         } => {
+            // More than PORTS and TARGET, or a first word that is neither a port
+            // nor a list, is a * the shell expanded.
+            refuse_file_names(&ports, &extra)?;
+            if is_all(&ports) {
+                all_takes_no_options(
+                    udp,
+                    as_port.is_some() || target.is_some() || target_arg.is_some() || proxy_protocol,
+                )?;
+                let answer: Value =
+                    protocol::call_typed_once(&state_dir, Method::ExposeAll, json!({ "on": true }))
+                        .await?;
+                print_expose_all(json, &answer);
+                return Ok(ExitCode::SUCCESS);
+            }
             let target = target.or(target_arg);
             if udp && proxy_protocol {
                 return Err(ErrorObject::new(
@@ -1507,8 +1524,28 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Expose {
-            action: Some(ExposeAction::Del { ports, udp }),
+            action: Some(ExposeAction::Del { ports, udp, extra }),
         } => {
+            refuse_file_names(&ports, &extra)?;
+            if is_all(&ports) {
+                all_takes_no_options(udp, false)?;
+                let answer: Value = protocol::call_typed_once(
+                    &state_dir,
+                    Method::ExposeAll,
+                    json!({ "on": false }),
+                )
+                .await?;
+                if json {
+                    print_json(&answer);
+                } else if answer["changed"] == json!(true) {
+                    println!(
+                        "stopped    all TCP ports; ports published on their own stay published"
+                    );
+                } else {
+                    println!("nothing to stop; expose add all was not active");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let ports = parse_port_list(&ports)?;
             let views: Vec<ExposeView> = protocol::call_typed_once(
                 &state_dir,
@@ -1562,6 +1599,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             let routes: Vec<RouteView> =
                 protocol::call_typed_once(&state_dir, Method::Routes, json!({})).await?;
             print_routes(json, &routes);
+            if !json {
+                let status: StatusView =
+                    protocol::call_typed_once(&state_dir, Method::Status, json!({})).await?;
+                let tun_on = status.access.wanted == "tun";
+                if let Some(offer) = status.exit_node.and_then(|exit| exit.offer(tun_on)) {
+                    println!();
+                    println!("{offer}");
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
@@ -2814,7 +2860,9 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             router: false,
             routes_waiting: Vec::new(),
             peers: 0,
+            shared_peers: 0,
             published: 0,
+            all_tcp: false,
             state_dir: state_dir.display().to_string(),
             socket: String::new(),
             started_unix: 0,
@@ -2823,6 +2871,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             saved: Default::default(),
             settings: None,
             peer_relay: None,
+            exit_node: None,
         },
         self_node: None,
         relays: Vec::new(),
@@ -3047,6 +3096,51 @@ fn is_port_list(text: &str) -> bool {
     text.contains(',') || text.contains('-')
 }
 
+/// Whether the ports argument of `latchet expose` means every TCP port.
+fn is_all(ports: &str) -> bool {
+    ports == "all" || ports == "*"
+}
+
+/// Catches `latchet expose add *` without quotes: the shell replaced the star
+/// with the names of the files in the current directory.
+fn refuse_file_names(ports: &str, extra: &[String]) -> Result<(), ErrorObject> {
+    let looks_like_ports = ports
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ',' || c == '-');
+    if extra.is_empty() && (is_all(ports) || looks_like_ports) {
+        return Ok(());
+    }
+    let message = if extra.is_empty() {
+        format!("\"{ports}\" is not a port number.")
+    } else {
+        String::from("Too many arguments; a * without quotes becomes a list of file names.")
+    };
+    Err(
+        ErrorObject::new(ErrorCode::InvalidArgument, message).with_hint(
+            "Write ports as 47984, 47984,47989 or 47998-48000, or the word all for every TCP port.",
+        ),
+    )
+}
+
+/// `all` is TCP only and always means the same port of 127.0.0.1.
+fn all_takes_no_options(udp: bool, others: bool) -> Result<(), ErrorObject> {
+    if udp {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "all covers TCP ports only: without a connection there is no way to tell whether a UDP port has a service.",
+        )
+        .with_hint("Name the UDP ports, for example latchet expose add 9000 --udp."));
+    }
+    if others {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "all takes no other options: every port goes to the same port of 127.0.0.1.",
+        )
+        .with_hint("Publish a port that needs another target or a header on its own; it takes precedence over all."));
+    }
+    Ok(())
+}
+
 /// Reads `47984`, `47984,47989`, `47998-48000` and mixes of them.
 ///
 /// The result keeps the order written. A range must ascend, no port may repeat
@@ -3240,6 +3334,7 @@ fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
     [
         ("router", on_off(settings.router)),
         ("tun", on_off(settings.tun)),
+        ("exit-node", on_off(settings.exit_node)),
         ("gateway", on_off(settings.gateway)),
         ("local-proxy", local_proxy),
         ("relay", on_off(settings.relay)),
@@ -3354,6 +3449,13 @@ async fn set_command(
         if name == "router" && settings.router {
             println!("This node may forward traffic now. Nothing is forwarded until an administrator adds a route through it.");
         }
+        if settings.exit_node && matches!(name, "exit-node" | "tun") {
+            let status: StatusView =
+                protocol::call_typed_once(state_dir, Method::Status, json!({})).await?;
+            if let Some(line) = status.exit_node.and_then(|exit| exit.status_line()) {
+                println!("exit     {line}");
+            }
+        }
         if let Some(note) = proxy_note {
             println!("{note}");
         }
@@ -3410,6 +3512,9 @@ fn set_saved(
         name: name.to_owned(),
         value: value.to_owned(),
     })?;
+    if change == crate::daemon::settings::Change::ExitNode(true) {
+        crate::daemon::settings::exit_node_supported()?;
+    }
     let location = StateLocation::directory(state_dir.to_path_buf());
     let saved = change.applied_to(state::load_preferences(&location)?);
     state::save_preferences(&location, &saved)?;
@@ -3424,6 +3529,7 @@ fn set_saved(
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
+        exit_node: saved.exit_node,
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),
@@ -3445,10 +3551,16 @@ fn set_saved(
 
 fn print_expose_list(json: bool, services: &ServicesView) {
     if json {
-        print_json(&services.expose);
+        let mut entries: Vec<Value> = services.expose.iter().map(|view| json!(view)).collect();
+        if services.all_tcp {
+            entries.push(json!({ "proto": "tcp", "all": true, "local": "127.0.0.1" }));
+        }
+        print_json(&entries);
         return;
     }
-    if services.published.is_empty() {
+    if services.all_tcp {
+        println!("{ALL_TCP_LINE}");
+    } else if services.published.is_empty() {
         println!("no ports are published");
     }
     for published in &services.published {
@@ -3511,8 +3623,14 @@ fn print_status(json: bool, status: &StatusView) {
         println!("notice   {notice}");
     }
     println!("map      version {}", status.map_version);
-    println!("peers    {}", status.peers);
+    match status.shared_peers {
+        0 => println!("peers    {}", status.peers),
+        shared => println!("peers    {} ({shared} from other networks)", status.peers),
+    }
     println!("ports    {} published", status.published);
+    if status.all_tcp {
+        println!("ports    {ALL_TCP_LINE}");
+    }
     match &status.settings {
         Some(settings) => println!("settings {}", settings_text(settings)),
         None => println!("router   {}", if status.router { "on" } else { "off" }),
@@ -3554,6 +3672,13 @@ fn print_status(json: bool, status: &StatusView) {
         if let Some(hint) = &status.access.hint {
             println!("tun      {hint}");
         }
+    }
+    if let Some(line) = status
+        .exit_node
+        .as_ref()
+        .and_then(|exit| exit.status_line())
+    {
+        println!("exit     {line}");
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
@@ -3705,7 +3830,7 @@ fn print_peers(json: bool, peers: &[PeerView]) {
                 .join(",")
         };
         println!(
-            "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}",
+            "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}{}",
             peer.name,
             if peer.paused {
                 "paused"
@@ -3718,7 +3843,12 @@ fn print_peers(json: bool, peers: &[PeerView]) {
             peer.rtt_ms
                 .map(|rtt| format!("{rtt}ms"))
                 .unwrap_or_else(|| String::from("-")),
-            ports
+            ports,
+            if peer.shared {
+                "  (from another network)"
+            } else {
+                ""
+            }
         );
     }
 }
@@ -3728,8 +3858,13 @@ fn print_services(json: bool, services: &ServicesView) {
         print_json(services);
         return;
     }
+    if services.all_tcp {
+        println!("published  {ALL_TCP_LINE}");
+    }
     if services.published.is_empty() {
-        println!("published  no ports");
+        if !services.all_tcp {
+            println!("published  no ports");
+        }
     } else {
         for published in &services.published {
             let target = services
@@ -3806,6 +3941,27 @@ fn print_expose(json: bool, added: &Added<ExposeView>) {
         "published  {}:{} -> {}{header}{already}",
         view.proto, view.overlay_port, view.local
     );
+}
+
+/// How the lists show `expose add all`.
+const ALL_TCP_LINE: &str = "all TCP ports -> 127.0.0.1";
+
+fn print_expose_all(json: bool, answer: &Value) {
+    if json {
+        print_json(answer);
+        return;
+    }
+    let already = if answer["changed"] == json!(true) {
+        ""
+    } else {
+        " (already active)"
+    };
+    println!("published  {ALL_TCP_LINE}{already}");
+    println!(
+        "Every node your network policy allows can now reach every TCP service on this machine,"
+    );
+    println!("including services that listen only on 127.0.0.1 and services you start later.");
+    println!("Stop it with: latchet expose del all");
 }
 
 fn print_expose_many(json: bool, views: &[Added<ExposeView>]) {
@@ -4346,6 +4502,39 @@ mod tests {
     }
 
     #[test]
+    fn a_star_the_shell_expanded_is_explained() {
+        let parse = |args: &[&str]| {
+            let all = [&["latchet", "expose", "add"], args].concat();
+            match Cli::try_parse_from(all).expect("parses").command {
+                Command::Expose {
+                    action: Some(ExposeAction::Add { ports, extra, .. }),
+                } => refuse_file_names(&ports, &extra),
+                other => panic!("unexpected command {other:?}"),
+            }
+        };
+        for good in [
+            &["all"][..],
+            &["*"],
+            &["80"],
+            &["80,443"],
+            &["80", "127.0.0.1:8080"],
+        ] {
+            parse(good).expect("accepted");
+        }
+        for bad in [
+            &["Cargo.toml"][..],
+            &["a", "b"],
+            &["a", "b", "c"],
+            &["80", "b", "c"],
+        ] {
+            let error = parse(bad).expect_err("refused");
+            assert!(error.hint.contains("the word all"), "{}", error.hint);
+        }
+        assert!(all_takes_no_options(true, false).is_err());
+        assert!(all_takes_no_options(false, true).is_err());
+    }
+
+    #[test]
     fn bad_port_lists_name_the_problem_and_carry_a_hint() {
         let too_many = (1..=65)
             .map(|port| port.to_string())
@@ -4482,7 +4671,7 @@ mod tests {
             assert_eq!(parsed, *name);
             assert_eq!(value, "on");
         }
-        assert!(Cli::try_parse_from(["latchet", "set", "exit-node", "on"]).is_err());
+        assert!(Cli::try_parse_from(["latchet", "set", "exit", "on"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "set", "router"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "set"]).is_err());
         // Only `latchet set relay off|on` is accepted; `--relay=` on `set` is explicitly refused.

@@ -51,7 +51,7 @@ use crate::daemon::server::{decode, Handler, HandlerFuture};
 use crate::daemon::view::{
     doctor_snapshot, peer_views, route_views, services_view, status_view, AccessRequestItemView,
     AccessRequestSubmitView, AccessRequestsView, ControlView, DialCheckView, EventView, EventsView,
-    ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
+    ExitNodeView, ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
 };
 use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
 use crate::sys::{socket, tun_bridge};
@@ -119,7 +119,7 @@ pub struct UpOptions {
     /// Firewall mark for every socket the daemon opens.
     pub bypass_mark: Option<u32>,
     /// Send the traffic no more specific route claims through the exit node a
-    /// route offers. Only meaningful together with the TUN device.
+    /// route offers, and keep doing so at the next start. Needs the TUN device.
     pub exit_node: bool,
     /// Optional declarative config file watched for live reloads.
     pub config_file: Option<PathBuf>,
@@ -217,6 +217,25 @@ fn bypass_mark_error(mark: u32, error: &std::io::Error) -> ErrorObject {
         format!("The daemon could not mark its sockets with {mark}: {error}."),
     )
     .with_hint(hint)
+}
+
+/// Marks the daemon's sockets for the exit node, where that is what keeps its
+/// own traffic out of the tunnel. A mark already in force stays.
+fn mark_for_exit() -> Result<(), ErrorObject> {
+    if !tun_bridge::exit_uses_mark() || latchet_core::egress::bypass_mark().is_some() {
+        return Ok(());
+    }
+    latchet_core::egress::set_bypass_mark(tun_bridge::EXIT_MARK).map_err(|error| {
+        let code = match error.kind() {
+            std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+            _ => ErrorCode::IoError,
+        };
+        ErrorObject::new(
+            code,
+            format!("The daemon could not mark its own connections, which keeps them out of the exit node's tunnel: {error}. The setting is unchanged."),
+        )
+        .with_hint("The daemon needs the CAP_NET_ADMIN capability; run the installer again with --tun to give it to the service.")
+    })
 }
 
 /// Starts the daemon and waits until it stops.
@@ -372,13 +391,7 @@ async fn run_session(
     tokio::spawn(test_panic::watch(state_dir.clone()));
     // Before any socket exists: a daemon that cannot mark must not start, or its
     // traffic would loop into the tunnel the operator is about to build.
-    // An exit node needs the mark too: it is what keeps the daemon's own
-    // traffic out of the rule that sends everything else into the device.
-    let mark = options.bypass_mark.or(options
-        .exit_node
-        .then_some(tun_bridge::EXIT_MARK)
-        .filter(|_| tun_bridge::exit_uses_mark()));
-    if let Some(mark) = mark {
+    if let Some(mark) = options.bypass_mark {
         latchet_core::egress::set_bypass_mark(mark)
             .map_err(|error| bypass_mark_error(mark, &error))?;
     }
@@ -437,7 +450,7 @@ async fn run_session(
     }
     let secret_sync = secret_sync.as_ref();
 
-    let saved = if options.ephemeral {
+    let mut saved = if options.ephemeral {
         latchet_core::state::NodePreferences::default()
     } else {
         latchet_core::state::load_preferences(&StateLocation::directory(options.state_dir.clone()))
@@ -459,7 +472,27 @@ async fn run_session(
                 }
             })?
     };
+    let flagged_exit = options.exit_node;
     let options = &settings::with_saved(options, &saved);
+    if flagged_exit {
+        if !options.tun {
+            return Err(settings::exit_node_needs_tun());
+        }
+        mark_for_exit()?;
+        if !options.ephemeral && !saved.exit_node {
+            saved.exit_node = true;
+            latchet_core::state::save_preferences(
+                &StateLocation::directory(options.state_dir.clone()),
+                &saved,
+            )?;
+        }
+    } else if options.exit_node && options.tun {
+        // A saved setting does not keep the node offline: it runs without the
+        // exit node, and status says why.
+        if let Err(error) = mark_for_exit() {
+            tracing::warn!(error = %error.message, "the exit node is not used");
+        }
+    }
 
     let status_publisher = match &options.status_configmap {
         Some(cm_name) => Some(K8sStatusPublisher::from_env(
@@ -694,6 +727,7 @@ async fn run_session(
     // TUN mode needs nothing from the node but its names: every address it
     // hands out comes from the local block. When it cannot run, the daemon
     // stays up and the local proxy carries the applications.
+    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new(options.exit_node));
     let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
         dns: tun_bridge::DnsSettings {
             enabled: options.dns,
@@ -703,9 +737,7 @@ async fn run_session(
         },
         system_stack: !options.tun_userspace,
         control_host: view::control_host(&state_dir),
-        exit_mark: options
-            .exit_node
-            .then_some(mark.unwrap_or(tun_bridge::EXIT_MARK)),
+        exit: Arc::clone(&exit),
         state_dir: (!options.ephemeral).then(|| state_dir.clone()),
     });
     let (access, access_task) = match access::start(
@@ -753,6 +785,7 @@ async fn run_session(
                 && !options.forward_bind.is_loopback(),
             bus,
             access,
+            exit,
             persist: !options.ephemeral,
             forward_bind: options.forward_bind,
             declared: Mutex::new(declared),
@@ -1409,7 +1442,9 @@ impl WaitingStatus {
             ready: false,
             map_version: 0,
             peers: 0,
+            shared_peers: 0,
             published: 0,
+            all_tcp: false,
             state_dir: self.state_dir.display().to_string(),
             socket: self.socket_address.clone(),
             started_unix: self.started_unix,
@@ -1420,6 +1455,7 @@ impl WaitingStatus {
             saved: Default::default(),
             settings: None,
             peer_relay: None,
+            exit_node: None,
         }
     }
 
@@ -1907,6 +1943,8 @@ struct StateInner {
     /// The TUN bridge or the local proxy, and how applications reach the
     /// network through them.
     access: Arc<access::Access>,
+    /// Whether this machine's traffic goes through an exit node.
+    exit: Arc<tun_bridge::exit::ExitSwitch>,
     /// Whether the node keeps state on disk, which is where the ports and
     /// forwards added by commands are saved.
     persist: bool,
@@ -2155,7 +2193,11 @@ impl Handler for DaemonState {
 impl DaemonState {
     async fn execute(&self, method: Method, params: Value) -> Result<Value, ErrorObject> {
         match method {
-            Method::Status => value(self.status()),
+            Method::Status => {
+                let mut status = self.status();
+                status.exit_node = Some(self.exit_node_view().await);
+                value(status)
+            }
             Method::Stats => value(self.inner.node.stats()),
             Method::Peers => value(peer_views(
                 &self.inner.node,
@@ -2201,6 +2243,10 @@ impl DaemonState {
                     }
                 }
                 value(answer)
+            }
+            Method::ExposeAll => {
+                let params: ExposeAllParams = decode(params)?;
+                self.expose_all(params.on)
             }
             Method::Unexpose => {
                 let params: UnexposeParams = decode(params)?;
@@ -2273,7 +2319,13 @@ impl DaemonState {
                 self.unforward(params)
             }
             Method::Routes => value(route_views(&self.inner.node)),
-            Method::Set => self.set_setting(decode(params)?),
+            Method::Set => {
+                let params: settings::SetParams = decode(params)?;
+                match settings::Change::parse(&params)? {
+                    settings::Change::ExitNode(on) => self.set_exit_node(on).await,
+                    change => self.set_setting(change),
+                }
+            }
             Method::Settings => value(self.settings_view()?),
             Method::Proxy => {
                 let params: ProxyParams = decode(params)?;
@@ -2286,6 +2338,7 @@ impl DaemonState {
             }
             Method::Down => self.down(decode(params)?).await,
             Method::Doctor => {
+                let exit_node = self.exit_node_view().await;
                 let publications = self.inner.publications.lock().expect("publications");
                 let names = self.inner.access.names();
                 let mut snapshot = doctor_snapshot(
@@ -2298,6 +2351,14 @@ impl DaemonState {
                     self.inner.started_unix,
                 );
                 snapshot.status.access = self.inner.access.view();
+                // Sockets keep the mark after the exit node was switched off,
+                // when no rule looks at it any more.
+                if !exit_node.enabled {
+                    snapshot.bypass_mark = snapshot
+                        .bypass_mark
+                        .filter(|mark| *mark != tun_bridge::EXIT_MARK);
+                }
+                snapshot.status.exit_node = Some(exit_node);
                 value(snapshot)
             }
             Method::DialCheck => {
@@ -2306,16 +2367,14 @@ impl DaemonState {
             }
             Method::PolicyExplain => {
                 let params: PolicyExplainParams = decode(params)?;
-                let local_ports = {
-                    let publications = self.inner.publications.lock().expect("publications");
-                    publications.published_ports()
-                };
+                let publications = self.inner.publications.lock().expect("publications");
                 crate::policy::explain(
                     &self.inner.node,
                     &params.src,
                     &params.dst,
                     &params.port,
-                    &local_ports,
+                    &publications.published_ports(),
+                    |port| publications.all_tcp().is_some_and(|all| all.covers(port)),
                 )
             }
             Method::PolicyDraftCheck => {
@@ -2385,6 +2444,36 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Publishes every TCP port, or stops doing so, and saves the choice.
+    ///
+    /// The answer says whether anything changed. Ports published on their own
+    /// are left alone either way.
+    fn expose_all(&self, on: bool) -> Result<Value, ErrorObject> {
+        let mut publications = self.inner.publications.lock().expect("publications");
+        let running = publications.all_tcp().is_some();
+        let mut next = publications.saved().clone();
+        next.all_tcp = on && self.inner.persist;
+        let changed = running != on || publications.saved().all_tcp != next.all_tcp;
+        let started = if on && !running {
+            Some(self.inner.node.expose_all_tcp()?)
+        } else {
+            None
+        };
+        // Closing comes before the write: a state directory that cannot be
+        // written must not keep the ports open.
+        if !on {
+            publications.set_all_tcp(None);
+        }
+        if self.inner.persist {
+            next.store(&self.inner.state_dir)?;
+        }
+        if started.is_some() {
+            publications.set_all_tcp(started);
+        }
+        *publications.saved_mut() = next;
+        Ok(json!({ "all_tcp": on, "changed": changed }))
+    }
+
     /// Stops publishing ports that commands published, all or none, and forgets
     /// them so the next start does not bring them back.
     fn unexpose(&self, params: UnexposeParams) -> Result<Value, ErrorObject> {
@@ -2396,6 +2485,16 @@ impl DaemonState {
             // running, but it can still be forgotten.
             if let Err(error) = publications.check_expose_removable(proto, port) {
                 if !publications.saved().has_expose(proto.as_str(), port) {
+                    if error.code == ErrorCode::PortNotPublished
+                        && proto == Proto::Tcp
+                        && publications.all_tcp().is_some()
+                    {
+                        return Err(ErrorObject::new(
+                            ErrorCode::PortNotPublished,
+                            format!("Port {port}/tcp is not published on its own; this node publishes all its TCP ports."),
+                        )
+                        .with_hint("Run latchet expose del all, then publish the ports you want one by one."));
+                    }
                     return Err(error);
                 }
             }
@@ -2521,6 +2620,9 @@ impl DaemonState {
         {
             let mut publications = self.inner.publications.lock().expect("publications");
             *publications.saved_mut() = saved.clone();
+            if saved.all_tcp {
+                publications.set_all_tcp(Some(self.inner.node.expose_all_tcp()?));
+            }
         }
         for view in &saved.expose {
             let params = ExposeParams {
@@ -3138,6 +3240,7 @@ impl DaemonState {
         Ok(settings::SettingsView {
             router: self.inner.node.is_router(),
             tun: self.inner.access.wants_tun(),
+            exit_node: self.inner.exit.wanted(),
             gateway: declared.iter().any(|name| name == "gateway") || saved.gateway,
             local_proxy: self.inner.access.local_proxy().address.clone(),
             relay: self.inner.node.peer_relay_offer_host(),
@@ -3162,8 +3265,7 @@ impl DaemonState {
 
     /// Saves one setting. The router switches at once; the others start the
     /// node again in this process, which `restart` tells the command line.
-    fn set_setting(&self, params: settings::SetParams) -> Result<Value, ErrorObject> {
-        let change = settings::Change::parse(&params)?;
+    fn set_setting(&self, change: settings::Change) -> Result<Value, ErrorObject> {
         let declared = self.inner.declared.lock().expect("declared settings");
         if declared.iter().any(|name| name == change.name()) {
             return Err(settings::declared_error(change.name()));
@@ -3216,6 +3318,72 @@ impl DaemonState {
             let _ = shutdown.send(true);
         });
         value(json!({ "name": change.name(), "restart": true }))
+    }
+
+    /// Switches the exit node on the running node: no connection is closed.
+    async fn set_exit_node(&self, on: bool) -> Result<Value, ErrorObject> {
+        let change = settings::Change::ExitNode(on);
+        if self
+            .inner
+            .declared
+            .lock()
+            .expect("declared settings")
+            .iter()
+            .any(|name| name == change.name())
+        {
+            return Err(settings::declared_error(change.name()));
+        }
+        if on {
+            settings::exit_node_supported()?;
+            if !self.inner.access.wants_tun() {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "exit-node needs TUN mode, which is off: the traffic goes to the exit node through the TUN device.",
+                )
+                .with_hint("Run latchet set tun on, then latchet set exit-node on."));
+            }
+            mark_for_exit()?;
+        }
+        if self.inner.persist {
+            let after = change.applied_to(self.saved_preferences()?);
+            let location = StateLocation::directory(self.inner.state_dir.clone());
+            latchet_core::state::save_preferences(&location, &after)?;
+        }
+        let bridge_runs = self.inner.access.view().mode == "tun";
+        self.inner.exit.set(on, bridge_runs).await;
+        *self.inner.setting_error.lock().expect("setting error") = None;
+        value(json!({ "name": change.name(), "restart": false }))
+    }
+
+    /// The exit node part of status. While the routing is in place the system
+    /// is asked where it sends traffic, because another program can take it
+    /// at any time.
+    async fn exit_node_view(&self) -> ExitNodeView {
+        let wanted = self.inner.exit.wanted();
+        let outcome = self.inner.exit.outcome();
+        let tun = self.inner.access.tun_view();
+        let fake_ip = tun.as_ref().is_some_and(|tun| tun.checks.fake_ip);
+        let device = tun
+            .map(|tun| tun.device)
+            .filter(|_| wanted && outcome.installed);
+        let taken = match device {
+            Some(device) => tokio::task::spawn_blocking(move || {
+                tun_bridge::exit::taken_elsewhere(&device, |address| {
+                    crate::sys::host_net::route_get(address).ok().flatten()
+                })
+            })
+            .await
+            .unwrap_or_default(),
+            None => Default::default(),
+        };
+        view::exit_node_view(
+            wanted,
+            &self.inner.access.view(),
+            &outcome,
+            &taken,
+            fake_ip,
+            &route_views(&self.inner.node),
+        )
     }
 
     async fn down(&self, params: DownParams) -> Result<Value, ErrorObject> {
@@ -3420,6 +3588,13 @@ struct ExposeParams {
     /// Write a PROXY protocol header before the forwarded bytes.
     #[serde(default)]
     proxy_protocol: bool,
+}
+
+/// Parameters of `expose_all`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposeAllParams {
+    on: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4011,7 +4186,9 @@ mod tests {
             ready: false,
             map_version: 0,
             peers: 0,
+            shared_peers: 0,
             published: 0,
+            all_tcp: false,
             state_dir: String::from("/tmp/state"),
             socket: String::from("/tmp/state/daemon.sock"),
             started_unix: 1,
@@ -4022,6 +4199,7 @@ mod tests {
             saved: Default::default(),
             settings: None,
             peer_relay: None,
+            exit_node: None,
         };
         let state_dir = Path::new("/tmp/state");
         let unjoined = started_lines(&status, state_dir);

@@ -215,13 +215,17 @@ pub struct NetworkInfo {
     pub id: String,
     /// The domain suffix of names in this network.
     pub suffix: String,
+    /// What people call the network, which can differ from its suffix. `None`
+    /// when the control plane keeps no such name.
+    pub name: Option<String>,
 }
 
 impl NetworkInfo {
-    pub(crate) fn from_core(network: proto_netmap::Network) -> Self {
+    pub(crate) fn from_core(network: proto_netmap::Network, name: Option<String>) -> Self {
         Self {
             id: network.id.to_string(),
             suffix: network.suffix,
+            name,
         }
     }
 }
@@ -238,6 +242,9 @@ pub struct PeerInfo {
     pub tags: Vec<String>,
     /// The peer's network address.
     pub ip6: Ipv6Addr,
+    /// True when the peer is a node of another network that this node is
+    /// shared with. Check this instead of the name.
+    pub shared: bool,
 }
 
 impl PeerInfo {
@@ -251,6 +258,7 @@ impl PeerInfo {
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
             ip6: peer.ip6,
+            shared: peer.shared,
         }
     }
 }
@@ -439,7 +447,9 @@ impl Status {
             name: status.name.map(|name| name.as_str().to_owned()),
             renamed_from: status.renamed_from.map(|name| name.as_str().to_owned()),
             ip6: status.ip6,
-            network: status.network.map(NetworkInfo::from_core),
+            network: status
+                .network
+                .map(|network| NetworkInfo::from_core(network, status.network_name)),
             map_version: status.map_version,
             control_kx: status.control_kx,
             peers: status

@@ -193,7 +193,17 @@ unsafe fn options_in(options: *const LatchetOptions) -> Result<LatchetOptions, F
     // is a u32 at offset zero; an unaligned read makes no layout assumption.
     let size = unsafe { options.cast::<u32>().read_unaligned() } as usize;
     let known = std::mem::size_of::<LatchetOptions>();
-    if size < std::mem::size_of::<u32>() || size > MAX_OPTIONS_SIZE {
+    // A size that ends inside a member would leave part of a pointer behind.
+    let ends_at_member = [
+        std::mem::offset_of!(LatchetOptions, flags),
+        std::mem::offset_of!(LatchetOptions, join_token),
+        std::mem::offset_of!(LatchetOptions, state_dir),
+        std::mem::offset_of!(LatchetOptions, name),
+        std::mem::offset_of!(LatchetOptions, timeout_ms),
+        std::mem::offset_of!(LatchetOptions, shutdown_timeout_ms),
+    ]
+    .contains(&size);
+    if !(ends_at_member || (known..=MAX_OPTIONS_SIZE).contains(&size)) {
         return Err(FfiError::argument(
             format!("options.size is {size}, which is not a size of latchet_options."),
             "Set options.size to sizeof(latchet_options) before the call.",
@@ -935,7 +945,7 @@ pub unsafe extern "C" fn latchet_listener_free(listener: LatchetListener) {
 /// caller as a file descriptor.
 ///
 /// On success `out_fd` holds a close-on-exec descriptor and `out_peer_json`
-/// holds the peer identity as `{"key","name","tags","ip6"}`. The caller owns
+/// holds the peer identity as `{"key","name","tags","ip6","shared"}`. The caller owns
 /// the descriptor: reading, writing, setting deadlines, half-closing and
 /// closing it are ordinary socket operations, and closing it ends the network
 /// stream. `out_stream` receives the stream handle for
@@ -1383,7 +1393,7 @@ pub unsafe extern "C" fn latchet_udp_listener_free(listener: LatchetUdpListener)
 /// Waits for the next datagram on a published UDP port.
 ///
 /// On success `buffer` receives the payload, `out_len` its length and
-/// `out_peer_json` the sender as `{"key","name","tags","ip6"}`, exactly the
+/// `out_peer_json` the sender as `{"key","name","tags","ip6","shared"}`, exactly the
 /// object `latchet_accept` returns. A `timeout_ms` of zero waits up to the
 /// default deadline of 30 seconds and reports `timeout` when nothing arrived;
 /// call again to keep waiting.
@@ -2104,6 +2114,12 @@ mod tests {
         // SAFETY: the size is rejected before any byte past the structure is
         // read.
         assert!(unsafe { options_in(&options) }.is_err());
+        // Ten bytes end two bytes into the join key pointer.
+        for size in [1, 10, std::mem::size_of::<LatchetOptions>() - 1] {
+            options.size = size as u32;
+            // SAFETY: as above.
+            assert!(unsafe { options_in(&options) }.is_err(), "size {size}");
+        }
         // SAFETY: a null pointer is rejected.
         assert!(unsafe { options_in(std::ptr::null()) }.is_err());
     }
