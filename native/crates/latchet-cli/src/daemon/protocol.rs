@@ -241,6 +241,8 @@ pub fn frame_version(body: &[u8]) -> Result<Option<u32>, NotAFrame> {
         .map_err(|_| NotAFrame)
 }
 
+const RESTART_DAEMON_HINT: &str = "Restart the daemon so it runs the installed release: restart its service (with systemd: systemctl restart latchet), or end the old latchet process and start it again with latchet up. Running the installer again does this too.";
+
 /// The error for a peer that speaks another version of the local protocol.
 ///
 /// `peer` is what the other side is, as the reader of the message sees it.
@@ -256,9 +258,7 @@ pub fn version_mismatch(peer: &str, theirs: Option<u32>) -> ErrorObject {
             env!("CARGO_PKG_VERSION")
         ),
     )
-    .with_hint(
-        "Restart the daemon so it runs the installed release: restart its service (with systemd: systemctl restart latchet), or end the old latchet process and start it again with latchet up. Running the installer again does this too.",
-    )
+    .with_hint(RESTART_DAEMON_HINT)
 }
 
 /// A request frame.
@@ -396,13 +396,25 @@ impl Client {
         params: Value,
     ) -> Result<T, ErrorObject> {
         let value = self.call(method, params).await?;
-        serde_json::from_value(value).map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::IoError,
-                format!("The daemon sent a malformed answer: {error}."),
-            )
-        })
+        decode_answer(value)
     }
+}
+
+/// Reads the result of a call as the shape this command expects.
+///
+/// Both sides are one program, so an answer in this protocol version that does
+/// not fit comes from a daemon of another release.
+fn decode_answer<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ErrorObject> {
+    serde_json::from_value(value).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::VersionUnsupported,
+            format!(
+                "The running daemon is from another release, and this latchet {} cannot read its answer: {error}.",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .with_hint(RESTART_DAEMON_HINT)
+    })
 }
 
 /// One call on a fresh connection, for commands that need a single answer.
@@ -593,7 +605,8 @@ pub(crate) fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> 
     let user_service = crate::sys::state_dir::user_service_installed();
     let has_registration = crate::sys::state_dir::has_registration(state_dir);
     let has_saved_state = crate::sys::state_dir::has_saved_state(state_dir);
-    let system_has_socket = system_dir.is_some_and(crate::sys::state_dir::has_daemon_socket);
+    let system_daemon =
+        system_dir.is_some_and(|dir| socket::probe(dir) != socket::DaemonProbe::NotRunning);
     not_running_error_with(
         state_dir,
         system_dir,
@@ -602,7 +615,7 @@ pub(crate) fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> 
         user_service,
         has_registration,
         has_saved_state,
-        system_has_socket,
+        system_daemon,
         state_dir.join("latchet.log").exists(),
         crate::sys::state_dir::removal_reason(state_dir).as_deref(),
     )
@@ -617,7 +630,7 @@ fn not_running_error_with(
     user_service: bool,
     has_registration: bool,
     has_saved_state: bool,
-    system_has_socket: bool,
+    system_daemon: bool,
     background_log: bool,
     removal: Option<&str>,
 ) -> ErrorObject {
@@ -702,7 +715,7 @@ fn not_running_error_with(
     }
     let message = format!("No daemon is running for {}.", state_dir.display());
     let hint = match system_dir {
-        Some(sys) if state_dir != sys && system_has_socket => format!(
+        Some(sys) if state_dir != sys && system_daemon => format!(
             "Start one with latchet up, or omit --state-dir to use the system daemon at {}.",
             sys.display()
         ),
@@ -770,6 +783,26 @@ mod tests {
         assert!(!error.hint.contains("latchet down"), "{}", error.hint);
     }
 
+    /// Daemons up to 0.2.6 answered `policy_draft_check` with `widening: false`
+    /// where nothing was known, and did not list the declared routes. That
+    /// answer must be refused, not shown as "not widening".
+    #[test]
+    fn a_draft_check_answer_of_an_older_daemon_is_refused() {
+        let mut answer = serde_json::json!({
+            "valid": true, "errors": [], "tests": [],
+            "diff": { "scope": "map", "added": [], "removed": [], "truncated": false },
+            "widening": false, "endpoints": [], "notes": [],
+        });
+        let error = decode_answer::<crate::policy::DraftCheckView>(answer.clone())
+            .expect_err("an answer without the routes is refused");
+        assert_eq!(error.code, ErrorCode::VersionUnsupported);
+        assert!(error.hint.contains("systemctl restart latchet"));
+
+        answer["widening"] = Value::Null;
+        answer["routes"] = serde_json::json!([]);
+        decode_answer::<crate::policy::DraftCheckView>(answer).expect("a current answer is read");
+    }
+
     /// A daemon from before the version was stated answers without one.
     #[test]
     fn an_answer_without_a_version_is_reported_as_a_version_mismatch() {
@@ -820,8 +853,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn not_running_error_names_checked_dir_and_mentions_system_daemon_when_present() {
+    #[tokio::test]
+    async fn not_running_error_names_checked_dir_and_mentions_a_running_system_daemon() {
         let checked = std::env::temp_dir().join(format!(
             "latchet-not-running-checked-{}",
             std::process::id()
@@ -831,6 +864,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sys_dir);
         std::fs::create_dir_all(&sys_dir).expect("create fake system state dir");
 
+        // What an uninstall leaves behind is not a running daemon.
+        std::fs::write(sys_dir.join(latchet_proto::naming::STATE_FILE), b"{}").expect("write");
         let without_sock = not_running_error(&checked, Some(&sys_dir));
         assert_eq!(without_sock.code, ErrorCode::NotRunning);
         assert!(without_sock
@@ -838,8 +873,7 @@ mod tests {
             .contains(&checked.display().to_string()));
         assert!(!without_sock.hint.contains("omit --state-dir"));
 
-        let marker = sys_dir.join(crate::sys::state_dir::daemon_marker_file());
-        std::fs::write(&marker, b"").expect("write daemon marker");
+        let _listener = socket::Listener::bind(&sys_dir).expect("bind");
 
         let with_sock = not_running_error(&checked, Some(&sys_dir));
         assert_eq!(with_sock.code, ErrorCode::NotRunning);

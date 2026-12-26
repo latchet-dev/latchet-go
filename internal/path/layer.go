@@ -8,6 +8,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -48,6 +49,8 @@ type Config struct {
 	Flowing func(peer wire.NodeID) bool
 	// Changed is called when Published may return something new.
 	Changed func()
+	// PathChanged is called when the active path to a peer changes.
+	PathChanged func(peer wire.NodeID, kind string, rtt uint32)
 }
 
 type peer struct {
@@ -100,6 +103,9 @@ type Layer struct {
 	mode         Mode
 	paused       bool
 	closed       bool
+	lastPath     map[wire.NodeID]string
+	readHost     func([]netip.AddrPort, netip.Addr) (*host, bool)
+	routeSource  func(netip.AddrPort) netip.Addr
 
 	injectMu sync.Mutex
 	injected []injected
@@ -320,6 +326,10 @@ func (l *Layer) Opened(key wire.NodeID) (closed func()) {
 func (l *Layer) Info(key wire.NodeID) (kind string, rtt uint32) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.infoLocked(key)
+}
+
+func (l *Layer) infoLocked(key wire.NodeID) (kind string, rtt uint32) {
 	if d := l.direct.peers[key]; d != nil {
 		if c := d.find(d.selected); c != nil {
 			return "direct", c.rtt
@@ -339,6 +349,47 @@ func (l *Layer) Info(key wire.NodeID) (kind string, rtt uint32) {
 		}
 	}
 	return kind, rtt
+}
+
+type pathChange struct {
+	peer wire.NodeID
+	kind string
+	rtt  uint32
+}
+
+func (l *Layer) notifyPathChanges() {
+	if l.config.PathChanged == nil {
+		return
+	}
+	var changes []pathChange
+	l.mu.Lock()
+	if l.lastPath == nil {
+		l.lastPath = map[wire.NodeID]string{}
+	}
+	for key := range l.peers {
+		kind, rtt := l.infoLocked(key)
+		if prev, seen := l.lastPath[key]; !seen {
+			if kind != "" {
+				l.lastPath[key] = kind
+				changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt})
+			}
+		} else if prev != kind {
+			l.lastPath[key] = kind
+			changes = append(changes, pathChange{peer: key, kind: kind, rtt: rtt})
+		}
+	}
+	for key, prev := range l.lastPath {
+		if _, ok := l.peers[key]; !ok {
+			delete(l.lastPath, key)
+			if prev != "" {
+				changes = append(changes, pathChange{peer: key, kind: "", rtt: 0})
+			}
+		}
+	}
+	l.mu.Unlock()
+	for _, change := range changes {
+		l.config.PathChanged(change.peer, change.kind, change.rtt)
+	}
 }
 
 // Published returns what other nodes need to reach this one.
@@ -409,6 +460,7 @@ func (l *Layer) loop() {
 		}
 		l.chooseHome()
 		l.tick()
+		l.notifyPathChanges()
 		if l.config.Changed != nil {
 			l.config.Changed()
 		}
@@ -522,8 +574,10 @@ func (l *Layer) setLocal(now time.Time) {
 	}
 }
 
-// checkHost looks for new addresses and routes. After a change the relay
-// sessions start over, because they belong to the old source address.
+// checkHost looks for new addresses and routes. After a route change the relay
+// sessions start over, because they belong to the old source address. Any host
+// address change still updates direct paths through networkChanged so paths
+// the host keeps routing the same way survive.
 func (l *Layer) checkHost(reported bool) {
 	l.mu.Lock()
 	var relays []netip.AddrPort
@@ -535,9 +589,17 @@ func (l *Layer) checkHost(reported bool) {
 		}
 	}
 	selected := l.direct.selectedPaths()
+	read := l.readHost
+	if read == nil {
+		read = readHost
+	}
+	route := l.routeSource
+	if route == nil {
+		route = routeSource
+	}
 	l.mu.Unlock()
 
-	current, ok := readHost(relays, own)
+	current, ok := read(relays, own)
 	if !ok {
 		return
 	}
@@ -549,18 +611,23 @@ func (l *Layer) checkHost(reported bool) {
 	}
 	previous := l.host
 	l.host = current
-	changed := previous != nil && previous.differs(current)
-	if changed || reported {
+	routeChanged := previous != nil && previous.differs(current)
+	addrsChanged := previous != nil && !slices.Equal(previous.addrs, current.addrs)
+	if routeChanged || reported {
 		l.changedAt = now
-	} else if !within(l.changedAt, now, settling) {
+	}
+	restart := routeChanged || reported || within(l.changedAt, now, settling)
+	if !restart && !addrsChanged {
 		l.setLocal(now)
 		out := l.direct.take()
 		l.mu.Unlock()
 		l.dispatch(out)
 		return
 	}
-	l.dropRelays()
-	l.ensureRelays()
+	if restart {
+		l.dropRelays()
+		l.ensureRelays()
+	}
 	l.mu.Unlock()
 
 	// A path survives only if the host still routes it from an address it had
@@ -575,7 +642,7 @@ func (l *Layer) checkHost(reported bool) {
 	}
 	var keep []netip.AddrPort
 	for _, path := range selected[:min(len(selected), maxRouteChecks)] {
-		if ip := routeSource(path); previous != nil && has(previous, ip) && has(current, ip) {
+		if ip := route(path); previous != nil && has(previous, ip) && has(current, ip) {
 			keep = append(keep, path)
 		}
 	}

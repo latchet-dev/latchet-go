@@ -6,11 +6,12 @@
 //! the only command that also works when no daemon runs, in which case it
 //! checks the network itself with a temporary node.
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use latchet_core::node::{Node, NodeConfig, NodeStats};
 use latchet_core::state::{self, StateLocation};
 use latchet_proto::discovery::JoinCredential;
@@ -41,6 +42,8 @@ const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
 const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long the doctor waits for a control plane TCP connection.
 const DOCTOR_TCP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `latchet doctor` runs before printing a progress note on stderr.
+const DOCTOR_SLOW_NOTICE_DELAY: Duration = Duration::from_secs(3);
 
 /// The Latchet command line tool.
 #[derive(Debug, Parser)]
@@ -63,6 +66,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
+        hide = true,
         env = naming::JOIN_TOKEN_ENV,
         value_name = "KEY",
         hide_env_values = true
@@ -101,13 +105,17 @@ pub enum RelayMode {
 }
 
 /// What starts a node: shared by `up` and `login`.
-#[derive(Debug, Clone, clap::Args)]
+#[derive(Debug, Clone, Default, clap::Args)]
 pub struct UpArgs {
     /// Ask the network for this node name.
-    #[arg(long, env = "LATCHET_NAME")]
+    #[arg(long, env = "LATCHET_NAME", help_heading = "Node options")]
     pub name: Option<String>,
+    /// Keep the node key in memory and leave nothing on disk.
+    #[arg(long, help_heading = "Node options")]
+    pub ephemeral: bool,
+
     /// Create a TUN device so local applications reach the network by name.
-    #[arg(long)]
+    #[arg(long, help_heading = "Access and networking")]
     pub tun: bool,
     /// Connect the DNS answerer to the system instead of relying on the hosts file.
     ///
@@ -126,20 +134,11 @@ pub struct UpArgs {
         long,
         value_enum,
         num_args = 0..=1,
-        require_equals = true,
         default_missing_value = "auto",
-        value_name = "MODE"
+        value_name = "MODE",
+        help_heading = "Access and networking"
     )]
     pub dns: Option<DnsMode>,
-    /// Also answer DNS on this local address, for containers on this host.
-    ///
-    /// Needs --dns and the default system-stack mode. Point a container's
-    /// DNS (for Docker, "dns" in daemon.json) at the address; it answers the
-    /// same names with the same rules, and passes every other name on to the
-    /// host's name servers, so list only this address. Use the bridge address
-    /// of the containers, for example 172.17.0.1:53.
-    #[arg(long, value_name = "ADDRESS:PORT")]
-    pub dns_listen: Option<std::net::SocketAddrV4>,
     /// Serve a local proxy for browsers and proxy applications on this machine.
     ///
     /// Listens on a loopback address (default 127.0.0.1:7378) for HTTP and
@@ -161,53 +160,11 @@ pub struct UpArgs {
         env = "LATCHET_LOCAL_PROXY",
         value_name = "ADDRESS:PORT",
         num_args = 0..=1,
-        require_equals = true,
         default_missing_value = crate::config::DEFAULT_LOCAL_PROXY,
-        value_parser = crate::config::parse_local_proxy
+        value_parser = crate::config::parse_local_proxy,
+        help_heading = "Access and networking"
     )]
     pub local_proxy: Option<std::net::SocketAddr>,
-    /// Use the userspace packet stack instead of the default system-stack mode.
-    ///
-    /// Needs --tun. The default rewrites packets so the kernel's own TCP stack
-    /// terminates every flow; this option keeps the userspace stack instead.
-    #[arg(long)]
-    pub tun_userspace: bool,
-    /// Keep the node key in memory and leave nothing on disk.
-    #[arg(long)]
-    pub ephemeral: bool,
-    /// Serve the public ingress entries the network map assigns to this node.
-    #[arg(long)]
-    pub gateway: bool,
-    /// Forward routed requests to external targets, and keep doing so at
-    /// the next start.
-    ///
-    /// Same as latchet set router on. Your consent only: nothing is
-    /// forwarded until an administrator approves a route through this node.
-    #[arg(long)]
-    pub router: bool,
-    /// Limit an ephemeral router to these IPv4 networks, even under a broader route.
-    #[arg(long, requires_all = ["router", "ephemeral"], value_name = "CIDR,...")]
-    pub router_cidrs: Option<String>,
-    /// Offer or refuse to host peer relays for other nodes in the network (default: on).
-    ///
-    /// Passing `--relay=off` or `--relay=on` declares the setting for this run so
-    /// `latchet set relay` cannot override it.
-    #[arg(long, env = "LATCHET_RELAY", value_enum, value_name = "on|off")]
-    pub relay: Option<RelayMode>,
-    /// Run the cross-organization mode with the objects in this directory.
-    ///
-    /// Needs --router: the connector judges every routed request against
-    /// the signed authorizations in the directory before its policy route.
-    #[arg(long, value_name = "DIR")]
-    pub cross_org_dir: Option<PathBuf>,
-    /// Mark every socket the daemon opens, so a policy routing rule can keep
-    /// its traffic out of the TUN device (Linux only).
-    ///
-    /// Needs the network administration capability, which TUN mode already
-    /// has. Accepts a decimal or 0x-prefixed number other than zero. Without
-    /// it no socket is marked.
-    #[arg(long, value_name = "MARK", value_parser = parse_mark)]
-    pub bypass_mark: Option<u32>,
     /// Send this machine's traffic through an exit node, and keep doing so at
     /// the next start (Linux and macOS, needs TUN mode).
     ///
@@ -219,47 +176,170 @@ pub struct UpArgs {
     /// 0x4c54; on macOS it routes 0.0.0.0/1 and 128.0.0.0/1 into the device and
     /// keeps the control plane, relays and peers on the original gateway. It
     /// removes all of it when the route goes away or it stops. IPv4 only.
-    #[arg(long)]
+    #[arg(long, help_heading = "Access and networking")]
     pub exit_node: bool,
+
+    /// Serve the public ingress entries the network map assigns to this node.
+    #[arg(long, help_heading = "Routing and relay")]
+    pub gateway: bool,
+    /// Forward routed requests to external targets, and keep doing so at
+    /// the next start.
+    ///
+    /// Same as latchet set router on. Your consent only: nothing is
+    /// forwarded until an administrator approves a route through this node.
+    #[arg(long, help_heading = "Routing and relay")]
+    pub router: bool,
+    /// Limit an ephemeral router to these IPv4 networks, even under a broader route.
+    #[arg(
+        long,
+        requires_all = ["router", "ephemeral"],
+        value_name = "CIDR,...",
+        help_heading = "Routing and relay"
+    )]
+    pub router_cidrs: Option<String>,
+    /// Offer or refuse to host peer relays for other nodes in the network (default: on).
+    ///
+    /// Passing `--relay=off` or `--relay=on` declares the setting for this run so
+    /// `latchet set relay` cannot override it.
+    #[arg(
+        long,
+        env = "LATCHET_RELAY",
+        value_enum,
+        value_name = "on|off",
+        help_heading = "Routing and relay"
+    )]
+    pub relay: Option<RelayMode>,
+
     /// File path holding the join key; waited on at first start until non-empty.
-    #[arg(long, env = "LATCHET_JOIN_FILE", value_name = "FILE")]
+    #[arg(
+        long,
+        env = "LATCHET_JOIN_FILE",
+        value_name = "FILE",
+        help_heading = "Authentication"
+    )]
     pub join_file: Option<PathBuf>,
+    /// Informational hostname reported during registration instead of the OS hostname.
+    #[arg(
+        long,
+        env = "LATCHET_HOSTNAME",
+        value_name = "HOSTNAME",
+        help_heading = "Authentication"
+    )]
+    pub hostname: Option<String>,
+
     /// Config file with the exposed services, forwards, router role and local proxy.
     ///
     /// Watched for live reloads without restarting the daemon (including
     /// Kubernetes ConfigMap symlink updates).
-    #[arg(long, env = "LATCHET_CONFIG", value_name = "FILE")]
+    #[arg(
+        long,
+        env = "LATCHET_CONFIG",
+        value_name = "FILE",
+        help_heading = "Daemon and declarative config"
+    )]
     pub config: Option<PathBuf>,
     /// Declare an exposed service with the arguments of latchet expose add (repeatable; env splits on `;` or newline).
-    #[arg(long = "expose", env = "LATCHET_EXPOSE", value_name = "SPEC")]
+    #[arg(
+        long = "expose",
+        env = "LATCHET_EXPOSE",
+        value_name = "SPEC",
+        help_heading = "Daemon and declarative config"
+    )]
     pub expose: Vec<String>,
     /// Declare a local forward with the arguments of latchet forward add (repeatable; env splits on `;` or newline).
-    #[arg(long = "forward", env = "LATCHET_FORWARD", value_name = "SPEC")]
+    #[arg(
+        long = "forward",
+        env = "LATCHET_FORWARD",
+        value_name = "SPEC",
+        help_heading = "Daemon and declarative config"
+    )]
     pub forward: Vec<String>,
-    /// Persist node identity and state in a Kubernetes Secret instead of a volume.
-    #[arg(long, env = "LATCHET_STATE_SECRET", value_name = "SECRET")]
-    pub state_secret: Option<String>,
-    /// Namespace of the Kubernetes Secret (defaults to the pod's ServiceAccount namespace).
-    #[arg(long, env = "LATCHET_STATE_SECRET_NAMESPACE", value_name = "NAMESPACE")]
-    pub state_secret_namespace: Option<String>,
-    /// Informational hostname reported during registration instead of the OS hostname.
-    #[arg(long, env = "LATCHET_HOSTNAME", value_name = "HOSTNAME")]
-    pub hostname: Option<String>,
     /// Bind address for TCP and UDP forwards instead of 127.0.0.1.
     ///
     /// Intended for Kubernetes operator egress proxies that listen on their pod IP
     /// behind a NetworkPolicy. Unspecified (0.0.0.0 / ::), multicast, and broadcast
     /// addresses are refused.
-    #[arg(long, env = "LATCHET_FORWARD_BIND", value_name = "IP", value_parser = parse_forward_bind)]
+    #[arg(
+        long,
+        env = "LATCHET_FORWARD_BIND",
+        value_name = "IP",
+        value_parser = parse_forward_bind,
+        help_heading = "Daemon and declarative config"
+    )]
     pub forward_bind: Option<std::net::IpAddr>,
+    /// Also answer DNS on this local address, for containers on this host.
+    ///
+    /// Needs --dns and the default system-stack mode. Point a container's
+    /// DNS (for Docker, "dns" in daemon.json) at the address; it answers the
+    /// same names with the same rules, and passes every other name on to the
+    /// host's name servers, so list only this address. Use the bridge address
+    /// of the containers, for example 172.17.0.1:53.
+    #[arg(
+        long,
+        value_name = "ADDRESS:PORT",
+        help_heading = "Daemon and declarative config"
+    )]
+    pub dns_listen: Option<std::net::SocketAddrV4>,
+    /// Use the userspace packet stack instead of the default system-stack mode.
+    ///
+    /// Needs --tun. The default rewrites packets so the kernel's own TCP stack
+    /// terminates every flow; this option keeps the userspace stack instead.
+    #[arg(long, help_heading = "Daemon and declarative config")]
+    pub tun_userspace: bool,
+    /// Mark every socket the daemon opens, so a policy routing rule can keep
+    /// its traffic out of the TUN device (Linux only).
+    ///
+    /// Needs the network administration capability, which TUN mode already
+    /// has. Accepts a decimal or 0x-prefixed number other than zero. Without
+    /// it no socket is marked.
+    #[arg(
+        long,
+        value_name = "MARK",
+        value_parser = parse_mark,
+        help_heading = "Daemon and declarative config"
+    )]
+    pub bypass_mark: Option<u32>,
+    /// Run the cross-organization mode with the objects in this directory.
+    ///
+    /// Needs --router: the connector judges every routed request against
+    /// the signed authorizations in the directory before its policy route.
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Daemon and declarative config"
+    )]
+    pub cross_org_dir: Option<PathBuf>,
+
+    /// Persist node identity and state in a Kubernetes Secret instead of a volume.
+    #[arg(
+        long,
+        env = "LATCHET_STATE_SECRET",
+        value_name = "SECRET",
+        help_heading = "Kubernetes"
+    )]
+    pub state_secret: Option<String>,
+    /// Namespace of the Kubernetes Secret (defaults to the pod's ServiceAccount namespace).
+    #[arg(
+        long,
+        env = "LATCHET_STATE_SECRET_NAMESPACE",
+        value_name = "NAMESPACE",
+        help_heading = "Kubernetes"
+    )]
+    pub state_secret_namespace: Option<String>,
     /// Mirror public node identity (name, suffix, Latchet IP, online) to a Kubernetes ConfigMap.
-    #[arg(long, env = "LATCHET_STATUS_CONFIGMAP", value_name = "CONFIGMAP")]
+    #[arg(
+        long,
+        env = "LATCHET_STATUS_CONFIGMAP",
+        value_name = "CONFIGMAP",
+        help_heading = "Kubernetes"
+    )]
     pub status_configmap: Option<String>,
     /// Namespace of the status ConfigMap (defaults to the pod's ServiceAccount namespace).
     #[arg(
         long,
         env = "LATCHET_STATUS_CONFIGMAP_NAMESPACE",
-        value_name = "NAMESPACE"
+        value_name = "NAMESPACE",
+        help_heading = "Kubernetes"
     )]
     pub status_configmap_namespace: Option<String>,
 }
@@ -283,10 +363,16 @@ pub enum Command {
     /// --router, --gateway and --relay. Use a separate --state-dir for other up options.
     Login {
         /// Sign-in site to use.
-        #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]
+        #[arg(
+            long,
+            env = naming::LOGIN_SERVER_ENV,
+            value_name = "URL",
+            default_value = naming::login_base(),
+            help_heading = "Sign-in options"
+        )]
         server: String,
         /// Print the link and code without opening a browser.
-        #[arg(long)]
+        #[arg(long, help_heading = "Sign-in options")]
         no_browser: bool,
         /// Save the join key to FILE as environment lines and exit, for installers.
         #[arg(long, hide = true, value_name = "FILE")]
@@ -294,7 +380,12 @@ pub enum Command {
         #[arg(long, hide = true)]
         kind: Option<String>,
         /// Network the confirmation page should preselect; you still confirm it.
-        #[arg(long, value_name = "ID", value_parser = crate::login::parse_network_hint)]
+        #[arg(
+            long,
+            value_name = "ID",
+            value_parser = crate::login::parse_network_hint,
+            help_heading = "Sign-in options"
+        )]
         network: Option<String>,
         #[command(flatten)]
         args: UpArgs,
@@ -334,6 +425,11 @@ pub enum Command {
     },
     /// Show the routes this node may use, and the router of each.
     Routes,
+    /// Read-only policy diagnostics from this node's network map.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommand,
+    },
     /// Change a setting of this node: router, tun, exit-node, gateway, local-proxy or relay.
     ///
     /// A persistent node keeps settings across restarts. On an ephemeral node,
@@ -432,6 +528,16 @@ pub enum Command {
     Logout,
     /// Stop the daemon of this state directory; the node stays registered.
     Down,
+    /// Update Latchet to the latest release.
+    ///
+    /// Runs the published installer, which checks the release and restarts the
+    /// node. The node keeps its identity and settings. When this is the latest
+    /// release already, nothing changes.
+    Update {
+        /// Install this release instead of the latest, which can be an older one.
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+    },
     /// Uninstall Latchet from this machine.
     ///
     /// Automatically detects whether Latchet was installed system-wide or for
@@ -624,6 +730,31 @@ pub enum ForwardAction {
     },
 }
 
+/// The read-only policy diagnostic subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Explain whether this node's network map allows an access and whether the port is published.
+    Explain {
+        /// Source node name, "self", or node id.
+        #[arg(value_name = "SRC")]
+        src: String,
+        /// Destination node name, "self", node id, or routed target.
+        #[arg(value_name = "DST")]
+        dst: String,
+        /// Port to check, such as tcp:5432, udp:53, or icmp.
+        #[arg(value_name = "PORT")]
+        port: String,
+    },
+    /// Validate a policy draft and diff it against this node's network map.
+    ///
+    /// Pass a JSON policy draft file, or `-` (or omit FILE) to read from standard input.
+    DraftCheck {
+        /// Path to a JSON policy draft file, or `-` for standard input.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+}
+
 /// The local daemon administration subcommands.
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
@@ -706,14 +837,134 @@ fn version_json() -> Value {
     })
 }
 
+/// Functional groupings for top-level `latchet --help`.
+///
+/// Clap 4 does not support grouping `Subcommand` variants with `help_heading`,
+/// so `cli_command` builds the grouped command listing from `Cli::command()`
+/// metadata while leaving `Cli::command().find_subcommand(...)` and subcommand
+/// help untouched.
+const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Getting started",
+        &["login", "up", "status", "down", "logout"],
+    ),
+    (
+        "Network & traffic",
+        &[
+            "peers",
+            "services",
+            "expose",
+            "forward",
+            "routes",
+            "proxy",
+            "local-proxy",
+            "set",
+            "ping",
+        ],
+    ),
+    (
+        "Access & policy",
+        &["request", "policy", "audit", "cross-org"],
+    ),
+    (
+        "Diagnostics & maintenance",
+        &[
+            "doctor",
+            "events",
+            "admin",
+            "update",
+            "uninstall",
+            "version",
+        ],
+    ),
+];
+
+fn format_grouped_subcommands(command: &clap::Command) -> String {
+    let mut abouts: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    for sub in command.get_subcommands() {
+        let name = sub.get_name();
+        if name == "help" {
+            continue;
+        }
+        let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+        abouts.insert(name, about);
+    }
+    let width = abouts
+        .keys()
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0)
+        .max("help".len());
+    let mut out = String::new();
+    for (heading, names) in SUBCOMMAND_GROUPS {
+        out.push_str(heading);
+        out.push_str(":\n");
+        for name in *names {
+            if let Some(about) = abouts.get(name) {
+                out.push_str(&format!("  {name:<width$}  {about}\n"));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Daemon, container, and Kubernetes flags on `UpArgs` that `latchet login`
+/// accepts (and forwards to `start_up` when running in the foreground) but
+/// hides from `latchet login --help` to keep onboarding help focused.
+const LOGIN_HIDDEN_ARGS: &[&str] = &[
+    "join_file",
+    "hostname",
+    "config",
+    "expose",
+    "forward",
+    "forward_bind",
+    "dns_listen",
+    "tun_userspace",
+    "bypass_mark",
+    "cross_org_dir",
+    "state_secret",
+    "state_secret_namespace",
+    "status_configmap",
+    "status_configmap_namespace",
+];
+
+/// Builds the top-level `clap::Command` with grouped subcommand help and
+/// focused per-subcommand option visibility.
+pub(crate) fn cli_command() -> clap::Command {
+    let command = Cli::command();
+    let grouped = format_grouped_subcommands(&command);
+    let template = format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{grouped}Options:\n{{options}}\n"
+    );
+    let visible_join = command
+        .get_arguments()
+        .find(|arg| arg.get_id() == "join")
+        .expect("global --join arg")
+        .clone()
+        .hide(false);
+    command
+        .help_template(template)
+        .mut_subcommand("login", |mut sub| {
+            for id in LOGIN_HIDDEN_ARGS {
+                sub = sub.mut_arg(id, |arg| arg.hide(true));
+            }
+            sub
+        })
+        .mut_subcommand("up", |sub| {
+            sub.arg(visible_join.clone().help_heading("Authentication"))
+        })
+        .mut_subcommand("doctor", |sub| sub.arg(visible_join))
+}
+
 /// Runs the command line tool and returns its exit code.
 pub fn main() -> ExitCode {
     exit_on_panic();
     let args: Vec<String> = std::env::args_os()
         .map(|value| value.to_string_lossy().into_owned())
         .collect();
-    let cli = match Cli::try_parse_from(&args) {
-        Ok(cli) => cli,
+    let matches = match cli_command().try_get_matches_from(&args) {
+        Ok(matches) => matches,
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
             let _ = error.print();
             return ExitCode::SUCCESS;
@@ -737,6 +988,10 @@ pub fn main() -> ExitCode {
             }
             error.exit();
         }
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
     };
     if matches!(cli.command, Command::Version) {
         if cli.json {
@@ -1219,6 +1474,9 @@ pub(crate) async fn start_up(
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
+    if let Command::Update { version } = cli.command {
+        return crate::update::run(version, cli.json);
+    }
     if let Command::Uninstall {
         user,
         system,
@@ -1927,8 +2185,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Uninstall { .. } => {
-            unreachable!("uninstall is handled before state_dir resolution")
+        Command::Uninstall { .. } | Command::Update { .. } => {
+            unreachable!("handled before state_dir resolution")
         }
         Command::Admin {
             command: AdminCommand::Stats,
@@ -1967,6 +2225,33 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 ExitCode::FAILURE
             })
         }
+        Command::Policy { action } => match action {
+            PolicyCommand::Explain { src, dst, port } => {
+                let view: crate::policy::ExplainView = protocol::call_typed_once(
+                    &state_dir,
+                    Method::PolicyExplain,
+                    json!({ "src": src, "dst": dst, "port": port }),
+                )
+                .await?;
+                print_policy_explain(json, &view);
+                Ok(ExitCode::SUCCESS)
+            }
+            PolicyCommand::DraftCheck { file } => {
+                let policy = read_policy_draft_input(file.as_deref())?;
+                let view: crate::policy::DraftCheckView = protocol::call_typed_once(
+                    &state_dir,
+                    Method::PolicyDraftCheck,
+                    json!({ "policy": policy }),
+                )
+                .await?;
+                print_policy_draft_check(json, &view);
+                Ok(if view.valid {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                })
+            }
+        },
         Command::Audit { command } => match command {
             AuditCommand::Verify {
                 dir,
@@ -2316,6 +2601,30 @@ struct DoctorOutcome {
     events: Vec<EventView>,
 }
 
+/// Runs `future`, calling `on_slow` once if it is still pending after `delay`.
+async fn run_with_slow_notice<T, F>(
+    enabled: bool,
+    delay: Duration,
+    on_slow: impl FnOnce(),
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if !enabled {
+        return future.await;
+    }
+    let mut future = std::pin::pin!(future);
+    tokio::select! {
+        biased;
+        result = &mut future => result,
+        () = tokio::time::sleep(delay) => {
+            on_slow();
+            future.await
+        }
+    }
+}
+
 async fn doctor(
     state_dir: &Path,
     join: Option<&str>,
@@ -2323,8 +2632,17 @@ async fn doctor(
     targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
-    let mut outcome = collect_doctor(state_dir, join, targets).await?;
-    append_proxy_checks(state_dir, &mut outcome).await;
+    let outcome = run_with_slow_notice(
+        !json && std::io::stderr().is_terminal(),
+        DOCTOR_SLOW_NOTICE_DELAY,
+        || eprintln!("Still checking. This can take up to a minute."),
+        async {
+            let mut outcome = collect_doctor(state_dir, join, targets).await?;
+            append_proxy_checks(state_dir, &mut outcome).await;
+            Ok::<_, ErrorObject>(outcome)
+        },
+    )
+    .await?;
     emit_doctor_output(json, report_path, &outcome)?;
     Ok(outcome.report.ok)
 }
@@ -2855,6 +3173,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             },
             control_kx: None,
             notice: None,
+            update_available: None,
             ready: false,
             map_version: 0,
             router: false,
@@ -3603,74 +3922,97 @@ fn print_forward_line(forward: &ForwardView) {
     }
 }
 
-fn print_status(json: bool, status: &StatusView) {
-    if json {
-        print_json(status);
-        return;
-    }
-    println!("node     {}", status.node);
+fn status_lines(status: &StatusView) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!("node     {}", status.node));
     if let Some(name) = &status.name {
-        println!("name     {name}");
+        lines.push(format!("name     {name}"));
     }
     if let Some(network) = &status.network {
-        println!("network  {} ({})", network.suffix, network.id);
+        lines.push(format!("network  {} ({})", network.suffix, network.id));
     }
     if let Some(ip6) = &status.ip6 {
-        println!("ip6      {ip6}");
+        lines.push(format!("ip6      {ip6}"));
     }
-    println!("control  {}", control_text(&status.control));
+    lines.push(format!("control  {}", control_text(&status.control)));
+    if status.control.state == "failed" {
+        if let Some(error) = &status.control.error {
+            let hint = error.hint.trim();
+            if !hint.is_empty() {
+                lines.push(format!("control  {hint}"));
+            }
+            lines.push(format!(
+                "control  docs: {}",
+                crate::docs_link::url_for_code(error.code)
+            ));
+        }
+    }
     if let Some(notice) = &status.notice {
-        println!("notice   {notice}");
+        lines.push(format!("notice   {notice}"));
     }
-    println!("map      version {}", status.map_version);
+    if let Some(version) = &status.update_available {
+        match crate::update::installed_scope() {
+            Some(_) => lines.push(format!(
+                "update   {version} is available, run: latchet update"
+            )),
+            None => lines.push(format!("update   {version} is available")),
+        }
+    }
+    lines.push(format!("map      version {}", status.map_version));
     match status.shared_peers {
-        0 => println!("peers    {}", status.peers),
-        shared => println!("peers    {} ({shared} from other networks)", status.peers),
+        0 => lines.push(format!("peers    {}", status.peers)),
+        shared => lines.push(format!(
+            "peers    {} ({shared} from other networks)",
+            status.peers
+        )),
     }
-    println!("ports    {} published", status.published);
+    lines.push(format!("ports    {} published", status.published));
     if status.all_tcp {
-        println!("ports    {ALL_TCP_LINE}");
+        lines.push(format!("ports    {ALL_TCP_LINE}"));
     }
     match &status.settings {
-        Some(settings) => println!("settings {}", settings_text(settings)),
-        None => println!("router   {}", if status.router { "on" } else { "off" }),
+        Some(settings) => lines.push(format!("settings {}", settings_text(settings))),
+        None => lines.push(format!(
+            "router   {}",
+            if status.router { "on" } else { "off" }
+        )),
     }
     if let Some(pr) = &status.peer_relay {
         let declared = status
             .settings
             .as_ref()
             .is_some_and(|settings| settings.declared.iter().any(|name| name == "relay"));
-        println!("{}", peer_relay_status_line(pr, declared));
+        lines.push(format!("relay    {}", peer_relay_status_line(pr, declared)));
     }
     for view in &status.saved.expose {
-        println!(
+        lines.push(format!(
             "saved    publishes {}:{} -> {}",
             view.proto, view.overlay_port, view.local
-        );
+        ));
     }
     for view in &status.saved.forward {
         match &view.target {
-            Some(target) => println!(
+            Some(target) => lines.push(format!(
                 "saved    forwards {} -> {} -> {}:{}",
                 view.local, view.node, target, view.port
-            ),
-            None => println!(
+            )),
+            None => lines.push(format!(
                 "saved    forwards {} -> {}:{}",
                 view.local, view.node, view.port
-            ),
+            )),
         }
     }
     for name in &status.routes_waiting {
-        println!("route    {name}: router not enabled on the node");
+        lines.push(format!("route    {name}: router not enabled on the node"));
     }
-    println!("state    {}", status.state_dir);
+    lines.push(format!("state    {}", status.state_dir));
     if !status.socket.is_empty() {
-        println!("socket   {}", status.socket);
+        lines.push(format!("socket   {}", status.socket));
     }
     if let Some(line) = status.access.fallback_line() {
-        println!("tun      {line}");
+        lines.push(format!("tun      {line}"));
         if let Some(hint) = &status.access.hint {
-            println!("tun      {hint}");
+            lines.push(format!("tun      {hint}"));
         }
     }
     if let Some(line) = status
@@ -3678,37 +4020,48 @@ fn print_status(json: bool, status: &StatusView) {
         .as_ref()
         .and_then(|exit| exit.status_line())
     {
-        println!("exit     {line}");
+        lines.push(format!("exit     {line}"));
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
-            println!(
+            lines.push(format!(
                 "tun      {} for {}, {ip6_prefix}",
                 tun.device, tun.local_block
-            );
+            ));
         } else {
-            println!("tun      {} for {}", tun.device, tun.local_block);
+            lines.push(format!("tun      {} for {}", tun.device, tun.local_block));
         }
         for moved in &tun.moves {
-            println!("tun      {moved}");
+            lines.push(format!("tun      {moved}"));
         }
         for note in &tun.checks.notes {
-            println!("tun      {}", note_text(note));
+            lines.push(format!("tun      {}", note_text(note)));
         }
         for conflict in &tun.checks.conflicts {
-            println!("tun      conflict: {}", conflict.text());
+            lines.push(format!("tun      conflict: {}", conflict.text()));
         }
         for skipped in &tun.checks.skipped_routes {
-            println!("tun      route skipped: {}", skipped.text());
+            lines.push(format!("tun      route skipped: {}", skipped.text()));
         }
         if tun.checks.egress.state == crate::tun_check::EgressState::Error {
             for leak in &tun.checks.egress.leaks {
-                println!(
+                lines.push(format!(
                     "tun      ERROR: traffic to {} leaves through {} instead of {}",
                     leak.address, leak.device, tun.device
-                );
+                ));
             }
         }
+    }
+    lines
+}
+
+fn print_status(json: bool, status: &StatusView) {
+    if json {
+        print_json(status);
+        return;
+    }
+    for line in status_lines(status) {
+        println!("{line}");
     }
 }
 
@@ -3762,24 +4115,24 @@ fn format_human_rate(bps: u64) -> String {
 fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView, declared: bool) -> String {
     match pr.state.as_str() {
         "forwarding" => format!(
-            "Peer relay: forwarding ({}/{} sessions, {}, {} relayed)",
+            "forwarding ({}/{} sessions, {}, {} relayed)",
             pr.active_sessions,
             pr.max_sessions,
             format_human_rate(pr.rate_bps),
             format_human_bytes(pr.forwarded_bytes_out),
         ),
         "standby" => format!(
-            "Peer relay: standby (on, {}/{} sessions)",
-            pr.active_sessions, pr.max_sessions,
+            "standby (on, {}/{} sessions)",
+            pr.active_sessions, pr.max_sessions
         ),
         "disabled_local" if declared => {
-            String::from("Peer relay: off (change the start command or config file to enable)")
+            String::from("off (change the start command or config file to enable)")
         }
         "disabled_local" => {
-            String::from("Peer relay: off (disabled locally; run latchet set relay on to enable)")
+            String::from("off (disabled locally; run latchet set relay on to enable)")
         }
         // The server combines administrator policy and network eligibility in one flag.
-        _ => String::from("Peer relay: ineligible"),
+        _ => String::from("ineligible"),
     }
 }
 
@@ -4062,6 +4415,233 @@ fn print_routes(json: bool, routes: &[RouteView]) {
             println!("{:<name_width$}  routers {}", "", states.join(", "));
         }
     }
+}
+
+/// Largest policy draft file or stdin payload accepted by `latchet policy draft-check`.
+const MAX_POLICY_DRAFT_BYTES: usize = 1024 * 1024;
+
+fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+    use std::io::Read as _;
+
+    let from_stdin = file.is_none() || file == Some(Path::new("-"));
+    let mut bytes = Vec::new();
+    let limit = (MAX_POLICY_DRAFT_BYTES as u64) + 1;
+    if from_stdin {
+        std::io::stdin()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Could not read policy draft from standard input: {error}."),
+                )
+                .with_hint("Pass a readable JSON file path or pipe the policy document on stdin.")
+            })?;
+    } else {
+        let path = file.expect("checked non-stdin file");
+        let handle = std::fs::File::open(path).map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not open {}: {error}.", path.display()),
+            )
+            .with_hint("Check the file path and permissions, or pass `-` to read from stdin.")
+        })?;
+        handle
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Could not read {}: {error}.", path.display()),
+                )
+                .with_hint("Check that the path is a readable file.")
+            })?;
+    }
+    parse_policy_draft_bytes(&bytes)
+}
+
+fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+    if bytes.len() > MAX_POLICY_DRAFT_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "The policy draft is larger than the {} byte limit.",
+                MAX_POLICY_DRAFT_BYTES
+            ),
+        )
+        .with_hint("Pass a smaller JSON policy document."));
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The policy draft input is empty.",
+        )
+        .with_hint("Pass a JSON policy draft file or pipe JSON to standard input."));
+    }
+    serde_json::from_slice::<Value>(bytes).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The policy draft is not valid JSON: {error}."),
+        )
+        .with_hint("Fix the JSON syntax and run `latchet policy draft-check` again.")
+    })
+}
+
+fn format_policy_explain(view: &crate::policy::ExplainView) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let verdict = match view.allowed {
+        Some(true) => "allowed",
+        Some(false) => "denied",
+        None => "unknown",
+    };
+    match view.direction.as_deref() {
+        Some(direction) => {
+            let _ = writeln!(out, "verdict: {verdict} ({direction})");
+        }
+        None => {
+            let _ = writeln!(out, "verdict: {verdict}");
+        }
+    }
+    let _ = writeln!(out, "query: {} -> {} {}", view.src, view.dst, view.port);
+    if let Some(published) = view.published {
+        let _ = writeln!(out, "published: {}", if published { "yes" } else { "no" });
+    }
+    if let Some(route) = view.route.as_deref() {
+        match view.via.as_deref() {
+            Some(via) => {
+                let _ = writeln!(out, "route: {route} (via {via})");
+            }
+            None => {
+                let _ = writeln!(out, "route: {route}");
+            }
+        }
+    }
+    let _ = writeln!(out, "reason: {}", view.reason);
+    let _ = writeln!(out, "map version: {}", view.map_version);
+    out
+}
+
+fn print_policy_explain(json: bool, view: &crate::policy::ExplainView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    print!("{}", format_policy_explain(view));
+}
+
+fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "valid: {}", if view.valid { "yes" } else { "no" });
+    let widening = match view.widening {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let _ = writeln!(out, "widening: {widening}");
+    let _ = writeln!(out, "scope: {}", view.diff.scope);
+    if !view.errors.is_empty() {
+        let _ = writeln!(out, "errors:");
+        for error in &view.errors {
+            let _ = writeln!(out, "  - {error}");
+        }
+    }
+    if !view.tests.is_empty() {
+        let passed = view
+            .tests
+            .iter()
+            .filter(|test| test.passed == Some(true) && test.pairs > 0)
+            .count();
+        let unmatched = view
+            .tests
+            .iter()
+            .filter(|test| test.passed.is_none() || test.pairs == 0)
+            .count();
+        if unmatched > 0 {
+            let _ = writeln!(
+                out,
+                "tests: {passed}/{} passed ({unmatched} matched no pair)",
+                view.tests.len()
+            );
+        } else {
+            let _ = writeln!(out, "tests: {passed}/{} passed", view.tests.len());
+        }
+        for test in &view.tests {
+            let status = match test.passed {
+                Some(true) if test.pairs > 0 => "pass",
+                Some(false) => "fail",
+                _ => "unmatched",
+            };
+            let _ = write!(
+                out,
+                "  [{status}] {} -> {} {} (expect {}, {} pairs)",
+                test.src, test.dst, test.port, test.expect, test.pairs
+            );
+            if let Some(note) = test.note.as_deref() {
+                let _ = write!(out, " -- {note}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+    let truncated = if view.diff.truncated {
+        " (truncated)"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "diff: +{} -{}{truncated}",
+        view.diff.added.len(),
+        view.diff.removed.len()
+    );
+    for entry in &view.diff.added {
+        let _ = writeln!(
+            out,
+            "  + {} -> {}: {}",
+            entry.src,
+            entry.dst,
+            entry.ports.join(", ")
+        );
+    }
+    for entry in &view.diff.removed {
+        let _ = writeln!(
+            out,
+            "  - {} -> {}: {}",
+            entry.src,
+            entry.dst,
+            entry.ports.join(", ")
+        );
+    }
+    if !view.routes.is_empty() {
+        let _ = writeln!(out, "routes:");
+        for route in &view.routes {
+            let _ = writeln!(out, "  - {route}");
+        }
+    }
+    if !view.endpoints.is_empty() {
+        let _ = writeln!(out, "endpoints:");
+        for endpoint in &view.endpoints {
+            let _ = writeln!(out, "  - {endpoint}");
+        }
+    }
+    if !view.notes.is_empty() {
+        let _ = writeln!(out, "notes:");
+        for note in &view.notes {
+            let _ = writeln!(out, "  - {note}");
+        }
+    }
+    out
+}
+
+fn print_policy_draft_check(json: bool, view: &crate::policy::DraftCheckView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    print!("{}", format_policy_draft_check(view));
 }
 
 fn print_proxy(json: bool, view: &ProxyView) {
@@ -4458,6 +5038,154 @@ mod tests {
             };
             assert!(control_text(&control).starts_with(state), "{state}");
         }
+    }
+
+    fn minimal_status_view(control: ControlView) -> StatusView {
+        let mut view: StatusView = serde_json::from_value(json!({
+            "version": "t", "node": "n", "control": {"state": "registered"},
+            "ready": false, "map_version": 1, "peers": 0, "published": 0,
+            "state_dir": "/s", "socket": "", "started_unix": 0, "router": false
+        }))
+        .expect("status");
+        view.control = control;
+        view
+    }
+
+    #[test]
+    fn failed_control_status_shows_recovery_hint_and_docs_link() {
+        let error = ErrorObject::new(ErrorCode::NodeRemoved, "node was removed");
+        let view = minimal_status_view(ControlView {
+            state: String::from("failed"),
+            attempt: None,
+            delay_ms: None,
+            code: Some(error.code.as_str().to_owned()),
+            error: Some(error.clone()),
+        });
+        let lines = status_lines(&view);
+        let control_lines: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("control  "))
+            .collect();
+        assert_eq!(
+            control_lines,
+            vec![
+                "control  failed: node was removed",
+                &format!("control  {}", error.hint),
+                &format!(
+                    "control  docs: {}",
+                    crate::docs_link::url_for_code(ErrorCode::NodeRemoved)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_control_status_skips_empty_or_whitespace_hint() {
+        for blank in ["", "   \t "] {
+            let error = ErrorObject::new(ErrorCode::JoinSecretRequired, "join secret required")
+                .with_hint(blank);
+            let view = minimal_status_view(ControlView {
+                state: String::from("failed"),
+                attempt: None,
+                delay_ms: None,
+                code: Some(error.code.as_str().to_owned()),
+                error: Some(error),
+            });
+            let lines = status_lines(&view);
+            let control_lines: Vec<&str> = lines
+                .iter()
+                .map(String::as_str)
+                .filter(|line| line.starts_with("control  "))
+                .collect();
+            assert_eq!(
+                control_lines,
+                vec![
+                    "control  failed: join secret required",
+                    &format!(
+                        "control  docs: {}",
+                        crate::docs_link::url_for_code(ErrorCode::JoinSecretRequired)
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_control_status_without_error_object_shows_failed_only() {
+        let view = minimal_status_view(ControlView {
+            state: String::from("failed"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        let lines = status_lines(&view);
+        let control_lines: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("control  "))
+            .collect();
+        assert_eq!(control_lines, vec!["control  failed"]);
+    }
+
+    #[test]
+    fn peer_relay_status_line_formats_all_states_without_prefix_and_aligns_in_status() {
+        let base = |state: &str| crate::daemon::view::PeerRelayView {
+            state: state.to_owned(),
+            local_enabled: state != "disabled_local",
+            admin_allowed: matches!(state, "forwarding" | "standby"),
+            active_sessions: if state == "forwarding" { 3 } else { 0 },
+            max_sessions: 64,
+            rate_bps: if state == "forwarding" { 403 * 1024 } else { 0 },
+            forwarded_bytes_in: 0,
+            forwarded_bytes_out: if state == "forwarding" {
+                20 * 1024 * 1024
+            } else {
+                0
+            },
+            forwarded_packets: 0,
+            dropped_congestion: 0,
+        };
+
+        assert_eq!(
+            peer_relay_status_line(&base("forwarding"), false),
+            "forwarding (3/64 sessions, 403 KiB/s, 20.0 MiB relayed)"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("standby"), false),
+            "standby (on, 0/64 sessions)"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("disabled_local"), false),
+            "off (disabled locally; run latchet set relay on to enable)"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("disabled_local"), true),
+            "off (change the start command or config file to enable)"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("excluded_admin"), false),
+            "ineligible"
+        );
+        assert_eq!(
+            peer_relay_status_line(&base("ineligible"), false),
+            "ineligible"
+        );
+
+        let mut view = minimal_status_view(ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        view.peer_relay = Some(base("ineligible"));
+        let lines = status_lines(&view);
+        assert!(
+            lines.iter().any(|line| line == "relay    ineligible"),
+            "expected aligned relay line in {lines:?}"
+        );
     }
 
     #[test]
@@ -5348,5 +6076,450 @@ mod tests {
         assert!(!timeout.hint.contains("deadline"), "{}", timeout.hint);
         let limited = without_false_promise(ErrorObject::from_code(ErrorCode::RateLimited));
         assert!(!limited.hint.contains("automatically"), "{}", limited.hint);
+    }
+
+    #[test]
+    fn policy_subcommands_parse_explain_and_draft_check() {
+        let explain = Cli::try_parse_from([
+            "latchet", "policy", "explain", "api", "db", "tcp:5432", "--json",
+        ])
+        .expect("policy explain");
+        assert!(explain.json);
+        match explain.command {
+            Command::Policy {
+                action: PolicyCommand::Explain { src, dst, port },
+            } => {
+                assert_eq!(src, "api");
+                assert_eq!(dst, "db");
+                assert_eq!(port, "tcp:5432");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft_file = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "draft-check",
+            "latchet-policy.json",
+            "--json",
+        ])
+        .expect("policy draft-check file");
+        assert!(draft_file.json);
+        match draft_file.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file },
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft_dash =
+            Cli::try_parse_from(["latchet", "policy", "draft-check", "-"]).expect("dash stdin");
+        match draft_dash.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file },
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("-")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft_stdin =
+            Cli::try_parse_from(["latchet", "policy", "draft-check"]).expect("omitted stdin");
+        match draft_stdin.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file },
+            } => {
+                assert!(file.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_draft_bytes_rejects_empty_invalid_and_oversized_inputs() {
+        let valid = parse_policy_draft_bytes(br#"{"rules":[]}"#).expect("valid json");
+        assert_eq!(valid, json!({"rules": []}));
+
+        let empty = parse_policy_draft_bytes(b"   \n\t ").expect_err("empty");
+        assert_eq!(empty.code, ErrorCode::InvalidArgument);
+
+        let malformed = parse_policy_draft_bytes(b"{not json").expect_err("malformed");
+        assert_eq!(malformed.code, ErrorCode::InvalidArgument);
+
+        let oversized = vec![b' '; MAX_POLICY_DRAFT_BYTES + 1];
+        let err = parse_policy_draft_bytes(&oversized).expect_err("oversized");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn policy_human_and_json_views_are_concise_and_stable() {
+        let explain = crate::policy::ExplainView {
+            src: String::from("api"),
+            dst: String::from("db"),
+            port: String::from("tcp:5432"),
+            allowed: Some(true),
+            direction: Some(String::from("out")),
+            published: Some(false),
+            reason: String::from(
+                "Policy allows api to reach db on tcp:5432, but db does not publish tcp:5432.",
+            ),
+            route: None,
+            via: None,
+            map_version: 7,
+        };
+        let rendered = format_policy_explain(&explain);
+        assert!(rendered.contains("verdict: allowed (out)"), "{rendered}");
+        assert!(rendered.contains("published: no"), "{rendered}");
+        assert!(rendered.contains("map version: 7"), "{rendered}");
+        let encoded = serde_json::to_value(&explain).expect("encode explain");
+        assert_eq!(encoded["allowed"], json!(true));
+        assert_eq!(encoded["published"], json!(false));
+        assert_eq!(encoded["map_version"], json!(7));
+        assert!(encoded.get("route").is_none());
+
+        let draft = crate::policy::DraftCheckView {
+            valid: false,
+            errors: vec![String::from("test 0 failed")],
+            tests: vec![
+                crate::policy::DraftTestView {
+                    index: 0,
+                    src: String::from("node:api"),
+                    dst: String::from("node:db"),
+                    port: String::from("tcp:5432"),
+                    expect: String::from("deny"),
+                    passed: Some(false),
+                    pairs: 1,
+                    note: None,
+                },
+                crate::policy::DraftTestView {
+                    index: 1,
+                    src: String::from("node:other"),
+                    dst: String::from("node:db"),
+                    port: String::from("tcp:5432"),
+                    expect: String::from("allow"),
+                    passed: None,
+                    pairs: 0,
+                    note: Some(String::from(
+                        "No visible node matches one of the selectors.",
+                    )),
+                },
+            ],
+            diff: crate::policy::DraftDiffView {
+                scope: String::from("this node's network map"),
+                added: vec![crate::policy::DiffEntryView {
+                    src: String::from("api"),
+                    dst: String::from("db"),
+                    ports: vec![String::from("tcp:5432")],
+                }],
+                removed: Vec::new(),
+                truncated: false,
+            },
+            widening: Some(true),
+            routes: vec![String::from(
+                "corp: via node:router, src [node:api], targets [10.0.0.0/8], ports [tcp:443]",
+            )],
+            endpoints: Vec::new(),
+            notes: vec![String::from("advisory local netmap scope")],
+        };
+        let rendered = format_policy_draft_check(&draft);
+        assert!(rendered.contains("valid: no"), "{rendered}");
+        assert!(rendered.contains("widening: yes"), "{rendered}");
+        assert!(
+            rendered.contains("tests: 0/2 passed (1 matched no pair)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[fail] node:api -> node:db"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[unmatched] node:other -> node:db"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("+ api -> db: tcp:5432"), "{rendered}");
+        assert!(rendered.contains("routes:\n  - corp:"), "{rendered}");
+        assert!(
+            rendered.contains("advisory local netmap scope"),
+            "{rendered}"
+        );
+        let encoded = serde_json::to_value(&draft).expect("encode draft");
+        assert_eq!(encoded["valid"], json!(false));
+        assert_eq!(encoded["widening"], json!(true));
+        assert_eq!(encoded["tests"][1]["passed"], json!(null));
+        assert_eq!(encoded["routes"].as_array().map(Vec::len), Some(1));
+        assert_eq!(encoded["diff"]["added"][0]["src"], json!("api"));
+
+        let unknown_widening = crate::policy::DraftCheckView {
+            valid: true,
+            errors: Vec::new(),
+            tests: Vec::new(),
+            diff: crate::policy::DraftDiffView {
+                scope: String::from("this node's network map"),
+                added: Vec::new(),
+                removed: Vec::new(),
+                truncated: false,
+            },
+            widening: None,
+            routes: Vec::new(),
+            endpoints: Vec::new(),
+            notes: Vec::new(),
+        };
+        let rendered_unknown = format_policy_draft_check(&unknown_widening);
+        assert!(
+            rendered_unknown.contains("widening: unknown"),
+            "{rendered_unknown}"
+        );
+        let encoded_unknown = serde_json::to_value(&unknown_widening).expect("encode unknown");
+        assert_eq!(encoded_unknown["widening"], json!(null));
+    }
+
+    fn render_cli_help(argv: &[&str]) -> String {
+        let error = cli_command()
+            .try_get_matches_from(argv)
+            .expect_err("expected help output");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        error.render().to_string()
+    }
+
+    #[test]
+    fn top_level_help_groups_all_subcommands_and_keeps_subcommand_help_intact() {
+        let help = render_cli_help(&["latchet", "--help"]);
+
+        for heading in [
+            "Getting started:",
+            "Network & traffic:",
+            "Access & policy:",
+            "Diagnostics & maintenance:",
+        ] {
+            assert!(help.contains(heading), "missing heading {heading}:\n{help}");
+        }
+
+        // Onboarding section comes first.
+        let getting_started_pos = help.find("Getting started:").expect("getting started");
+        let network_pos = help.find("Network & traffic:").expect("network");
+        assert!(getting_started_pos < network_pos);
+
+        // Every registered subcommand (except clap's synthetic `help`) is grouped once.
+        let raw = Cli::command();
+        let registered: std::collections::BTreeSet<&str> = raw
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .filter(|name| *name != "help")
+            .collect();
+        let mut grouped = std::collections::BTreeSet::new();
+        for (_, names) in SUBCOMMAND_GROUPS {
+            for name in *names {
+                assert!(
+                    grouped.insert(*name),
+                    "subcommand {name} listed more than once"
+                );
+                assert!(
+                    help.contains(&format!("  {name} ")),
+                    "subcommand {name} missing from top-level help:\n{help}"
+                );
+            }
+        }
+        assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
+        assert_eq!(registered.len(), 24);
+
+        // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
+        // and hidden on unrelated subcommands.
+        let up_help = render_cli_help(&["latchet", "up", "--help"]);
+        assert!(up_help.contains("--join <KEY>"), "{up_help}");
+        assert!(up_help.contains("--state-secret <SECRET>"), "{up_help}");
+        assert!(up_help.contains("Authentication:"), "{up_help}");
+        assert!(up_help.contains("Kubernetes:"), "{up_help}");
+        let auth_pos = up_help.find("Authentication:").expect("Authentication");
+        let join_pos = up_help.find("--join <KEY>").expect("--join");
+        let daemon_pos = up_help
+            .find("Daemon and declarative config:")
+            .expect("Daemon heading");
+        assert!(
+            auth_pos < join_pos && join_pos < daemon_pos,
+            "expected --join under Authentication:\n{up_help}"
+        );
+
+        let doctor_help = render_cli_help(&["latchet", "doctor", "--help"]);
+        assert!(doctor_help.contains("--join <KEY>"), "{doctor_help}");
+
+        let status_help = render_cli_help(&["latchet", "status", "--help"]);
+        assert!(!status_help.contains("--join"), "{status_help}");
+
+        let expose_add_help = render_cli_help(&["latchet", "expose", "add", "--help"]);
+        assert!(!expose_add_help.contains("--join"), "{expose_add_help}");
+    }
+
+    #[test]
+    fn login_help_shows_shared_options_and_hides_daemon_and_k8s_flags() {
+        let help = render_cli_help(&["latchet", "login", "--help"]);
+
+        for heading in [
+            "Sign-in options:",
+            "Node options:",
+            "Access and networking:",
+            "Routing and relay:",
+        ] {
+            assert!(help.contains(heading), "missing heading {heading}:\n{help}");
+        }
+        for flag in [
+            "--server",
+            "--no-browser",
+            "--network",
+            "--name",
+            "--ephemeral",
+            "--tun",
+            "--dns",
+            "--local-proxy",
+            "--exit-node",
+            "--gateway",
+            "--router",
+            "--router-cidrs",
+            "--relay",
+        ] {
+            assert!(help.contains(flag), "missing flag {flag}:\n{help}");
+        }
+        for omitted in [
+            "--join",
+            "--join-file",
+            "--bypass-mark",
+            "--tun-userspace",
+            "--dns-listen",
+            "--config",
+            "--expose",
+            "--forward",
+            "--forward-bind",
+            "--cross-org-dir",
+            "--state-secret",
+            "--state-secret-namespace",
+            "--status-configmap",
+            "--status-configmap-namespace",
+            "--hostname",
+        ] {
+            assert!(
+                !help.contains(&format!("{omitted} ")) && !help.contains(&format!("{omitted}\n")),
+                "login --help must omit {omitted}:\n{help}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_and_local_proxy_accept_space_and_equals_values_on_up_and_login() {
+        let default_proxy: std::net::SocketAddr = crate::config::DEFAULT_LOCAL_PROXY
+            .parse()
+            .expect("default local proxy");
+
+        for sub in ["up", "login"] {
+            let parse_up_args = |extra: &[&str]| -> UpArgs {
+                let mut argv = vec!["latchet", sub];
+                argv.extend_from_slice(extra);
+                let matches = cli_command()
+                    .try_get_matches_from(&argv)
+                    .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+                let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+                match cli.command {
+                    Command::Up { args } | Command::Login { args, .. } => args,
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            };
+
+            assert_eq!(parse_up_args(&["--dns"]).dns, Some(DnsMode::Auto));
+            assert_eq!(parse_up_args(&["--dns", "auto"]).dns, Some(DnsMode::Auto));
+            assert_eq!(parse_up_args(&["--dns=auto"]).dns, Some(DnsMode::Auto));
+            assert_eq!(
+                parse_up_args(&["--dns", "resolv-conf"]).dns,
+                Some(DnsMode::ResolvConf)
+            );
+            assert_eq!(
+                parse_up_args(&["--dns=resolv-conf"]).dns,
+                Some(DnsMode::ResolvConf)
+            );
+
+            let dns_then_tun = parse_up_args(&["--dns", "--tun"]);
+            assert_eq!(dns_then_tun.dns, Some(DnsMode::Auto));
+            assert!(dns_then_tun.tun);
+
+            assert_eq!(
+                parse_up_args(&["--local-proxy"]).local_proxy,
+                Some(default_proxy)
+            );
+            assert_eq!(
+                parse_up_args(&["--local-proxy", "127.0.0.1:7378"]).local_proxy,
+                Some(default_proxy)
+            );
+            assert_eq!(
+                parse_up_args(&["--local-proxy=127.0.0.1:7378"]).local_proxy,
+                Some(default_proxy)
+            );
+        }
+    }
+
+    #[test]
+    fn global_join_and_login_hidden_up_flags_still_parse() {
+        for argv in [
+            ["latchet", "--join", "KEY", "up"],
+            ["latchet", "up", "--join", "KEY"],
+        ] {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+            assert_eq!(cli.join.as_deref(), Some("KEY"));
+            assert!(matches!(cli.command, Command::Up { .. }));
+        }
+
+        for argv in [
+            ["latchet", "--join", "KEY", "doctor"],
+            ["latchet", "doctor", "--join", "KEY"],
+        ] {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            let cli = Cli::from_arg_matches(&matches).expect("from_arg_matches");
+            assert_eq!(cli.join.as_deref(), Some("KEY"));
+            assert!(matches!(cli.command, Command::Doctor { .. }));
+        }
+
+        let login_matches = cli_command()
+            .try_get_matches_from([
+                "latchet",
+                "login",
+                "--expose",
+                "8080",
+                "--hostname",
+                "devbox",
+            ])
+            .expect("login with hidden UpArgs flags");
+        let login_cli = Cli::from_arg_matches(&login_matches).expect("from_arg_matches");
+        match login_cli.command {
+            Command::Login { args, .. } => {
+                assert_eq!(args.expose, vec![String::from("8080")]);
+                assert_eq!(args.hostname.as_deref(), Some("devbox"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_notice_fires_only_when_enabled_and_delayed() {
+        let mut fired = 0usize;
+        let out =
+            run_with_slow_notice(true, Duration::from_secs(10), || fired += 1, async { 1 }).await;
+        assert_eq!((out, fired), (1, 0));
+
+        let out = run_with_slow_notice(false, Duration::from_millis(1), || fired += 1, async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            2
+        })
+        .await;
+        assert_eq!((out, fired), (2, 0));
+
+        let out = run_with_slow_notice(true, Duration::from_millis(5), || fired += 1, async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            3
+        })
+        .await;
+        assert_eq!((out, fired), (3, 1));
     }
 }

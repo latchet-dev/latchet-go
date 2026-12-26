@@ -372,6 +372,32 @@ func TestRevocationEndsOpenFlows(t *testing.T) {
 	expect(t, err, wire.CodePolicyDenied)
 }
 
+// A service that closes its stream as soon as a read fails must not turn a
+// revocation into what looks like the end of the data.
+func TestRevocationIsNotACleanEnd(t *testing.T) {
+	service, client := pair(t)
+	service.echo(80)
+	streams := make([]*Stream, 60)
+	for round := 0; round < 5; round++ {
+		for i := range streams {
+			stream, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exchange(t, stream, []byte("before"))
+			streams[i] = stream
+		}
+		service.allow(client, access{in: []string{"tcp:81"}})
+		for _, stream := range streams {
+			_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := stream.Read(make([]byte, 1)); err == nil || !strings.Contains(err.Error(), wire.NewError(wire.CodePolicyDenied).Error()) {
+				t.Fatalf("a revoked stream ended with %v", err)
+			}
+		}
+		service.allow(client, access{in: []string{"tcp:80"}})
+	}
+}
+
 // A peer that is done sending is no longer read from, so a reset has to be
 // noticed another way.
 func TestHalfClosedStreamReportsItsEnd(t *testing.T) {
@@ -1014,4 +1040,37 @@ func FuzzReassembler(f *testing.F) {
 			t.Fatalf("%d bytes leaked", r.memory)
 		}
 	})
+}
+
+func TestExpireDatagramsReportsReassemblyTimeout(t *testing.T) {
+	s := &Session{}
+	var reasons []Drop
+	s.SetOnDrop(func(reason Drop) {
+		reasons = append(reasons, reason)
+	})
+	a := &Association{}
+	c := &conn{session: s}
+	c.udp.flows = map[bool]map[uint64]*Association{
+		true:  {1: a},
+		false: {},
+	}
+	d := wire.UDPDatagram{
+		Flow:    1,
+		Payload: []byte("part"),
+		Fragment: &wire.Fragment{
+			Packet: 1,
+			Offset: 0,
+			Total:  16,
+		},
+	}
+	if _, result := c.udp.assembler.push(&a.parts, &d, time.Now().Add(-2*partialLifetime)); result != pending {
+		t.Fatalf("expected pending partial datagram, got %v", result)
+	}
+	c.expireDatagrams()
+	if got := s.Dropped(DropReassemblyTimeout); got != 1 {
+		t.Fatalf("Dropped(DropReassemblyTimeout) = %d, want 1", got)
+	}
+	if len(reasons) != 1 || reasons[0] != DropReassemblyTimeout || reasons[0].String() != "udp_reassembly_timeout" {
+		t.Fatalf("OnDrop reasons = %v, want [udp_reassembly_timeout]", reasons)
+	}
 }

@@ -229,6 +229,9 @@ async fn handle_conn(
                     tokio::select! {
                         _ = rx => {
                             let _ = write_event(&mut write_half, PushEvent::MapError { error: removal.clone() }).await;
+                            // Closing with a request still unread resets the
+                            // connection, and the daemon may then lose the event.
+                            while let Ok(Some(_)) = reader.next_payload().await {}
                             return Ok(());
                         }
                         payload = reader.next_payload() => {
@@ -268,6 +271,7 @@ async fn handle_conn(
                             notice: None,
                             control_endpoints: None,
                             network_name: None,
+                            latest_version: None,
                         };
                         write_response(
                             &mut write_half,
@@ -552,8 +556,12 @@ async fn running_daemon_exits_cleanly_with_rejoined_message_when_replaced() {
     let status = wait_for_exit(&mut child, Duration::from_secs(10));
     if status.is_none() {
         let _ = child.kill();
-        let _ = child.wait();
-        panic!("old daemon stayed alive after being replaced by a newer registration");
+        let output = child.wait_with_output().expect("wait output");
+        panic!(
+            "old daemon stayed alive after being replaced by a newer registration\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     let output = child.wait_with_output().expect("wait output");
     assert!(output.status.success(), "expected clean exit 0");
@@ -616,6 +624,7 @@ async fn running_daemon_does_not_delete_newer_identity_on_removal() {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         },
         &[endpoint],
     );
@@ -666,6 +675,7 @@ async fn startup_node_removed_exits_78_and_clears_stale_identity() {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         },
         &[endpoint],
     );
@@ -798,6 +808,7 @@ async fn login_recovers_when_running_daemon_reports_node_removed() {
             notice: None,
             control_endpoints: None,
             network_name: None,
+            latest_version: None,
         },
         &[ControlEndpoint::parse("127.0.0.1:7300").expect("endpoint")],
     );
